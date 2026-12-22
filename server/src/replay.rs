@@ -92,11 +92,6 @@ pub(crate) fn replay_image(mirror_screen: &vt100::Screen, retained: &[u8]) -> Ve
 
     img.extend_from_slice(&mirror_screen.state_diff(prev.screen()));
 
-    // The diff leaves the cursor wherever the last painted cell did; pin it
-    // to the mirror's real cursor position.
-    let (r, c) = mirror_screen.cursor_position();
-    img.extend_from_slice(format!("\x1b[{};{}H", r + 1, c + 1).as_bytes());
-
     img
 }
 
@@ -174,6 +169,17 @@ mod tests {
             b.screen().bracketed_paste(),
             "bracketed paste"
         );
+    }
+
+    /// With origin mode on, `CSI H` counts from the scroll region's top, so
+    /// an absolute cursor move after the dump lands in the wrong row.
+    #[test]
+    fn the_cursor_survives_origin_mode_inside_a_scroll_region() {
+        let mut mirror = Parser::new(8, 40, 0);
+        mirror.process(b"\x1b[3;6r\x1b[?6h\x1b[2;4Habc");
+        let mut client = Parser::new(8, 40, 0);
+        client.process(&replay_image(mirror.screen(), &[]));
+        assert_screens_equal(&client, &mirror);
     }
 
     /// The core regression: a replay window that has trimmed away the
