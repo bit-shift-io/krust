@@ -9,21 +9,27 @@ URL:            https://github.com/bit-shift-io/krust
 Source0:        %{url}/archive/refs/tags/v%{version}.tar.gz
 
 BuildRequires:  cargo
-BuildRequires:  rust-src
 BuildRequires:  gcc
+# server/build.rs compiles the client for the browser and embeds it.
+BuildRequires:  rust-std-static-wasm32-unknown-unknown
+BuildRequires:  lld
+
+# The release binary carries no debug symbols to split out.
+%global debug_package %{nil}
 
 %description
-A fast, single-binary web terminal emulator built in Rust. Uses Axum WebSocket server with portable-pty for system shell access, and a Rust/WASM Canvas 2D client for terminal rendering with VT100 ANSI parsing and truecolor support.
+A fast, single-binary web terminal emulator built in Rust. Uses Axum WebSocket server with portable-pty for system shell access, and a Rust/WASM WebGL2/Canvas 2D client for terminal rendering with VT100 ANSI parsing and truecolor support.
 
 %prep
 %autosetup -p1
-%cargo_prep
 
+# Crates are downloaded as Cargo.lock pins them, so the build needs network
+# access (mock: --enable-network).
 %build
-%cargo_build
+cargo build --release --locked
 
 %install
-%cargo_install
+install -Dpm0755 target/release/%{name} %{buildroot}%{_bindir}/%{name}
 
 %files
 %{_bindir}/%{name}
