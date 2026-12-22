@@ -37,11 +37,12 @@ Krust is a Rust terminal emulator with a two-crate workspace:
 | `client/src/links.rs` | Finds plain-text `http(s)://` addresses under a cell |
 | `client/src/ffi.rs` | Raw `extern "C"` imports from the `krust` JS module + safe wrappers |
 | `client/res/krust_runtime.js` | Browser-side FFI runtime (`window.KRUST_RUNTIME`); embedded into the server binary (`include_str!` in `handlers.rs`) |
-| `client/res/server.html` | Production HTML served by the server (embedded via `include_str!`) |
+| `client/res/server.html` | Page markup and style served by the server (embedded via `include_str!`) |
+| `client/res/js/` | The page's scripts, ES modules served from `/js/`; `ARCHITECTURE.md` says what each does. A new file goes in `SCRIPTS` in `handlers.rs` |
+| `client/res/browser-check.ts` | Browser tests: real server, headless Firefox over WebDriver BiDi (deno) |
 | `target/wasm/wasm32-unknown-unknown/release/terminal_client.wasm` | Raw WASM build output; embedded into the server binary (`include_bytes!` in `handlers.rs`) |
-| `client/res/index.html` | Minimal smoke-test HTML |
 | `Cargo.toml` | Workspace manifest (`server`, `client`) |
-| `TASKS.md` | Implementation roadmap |
+| `TASKS.md` | Open work |
 | `NOTES.md` | Design rationale and key decisions |
 
 ---
@@ -75,17 +76,16 @@ Krust is a Rust terminal emulator with a two-crate workspace:
   as `(ptr, len)` pairs allocated with `alloc` and freed with `free_string` /
   `free_result`; the runtime keeps `i32` handles into a heap registry
   (0 = null).
-- **Panics must stay visible.** Every wasm call site in `server.html` /
-  `render-test.html` wraps the exports in `try { ... } catch (_) {}`, and a
-  wasm panic reaches JS as a bare `RuntimeError: unreachable` with no message —
-  so a panic in the render path used to be completely silent while the WebGL
-  framebuffer went on presenting the last frame that finished drawing (which
-  looks like stale text that no longer matches the terminal state).
-  `install_panic_hook` in `client/src/exports.rs` logs message + source
-  location through `krust_console_log` on every wasm build; `init` also
-  panics with the underlying `TerminalState::new` error rather than a generic
-  string. Keep new entry points calling `install_panic_hook`, and keep real
-  error text in `unwrap_or_else`/`expect` messages.
+- **Panics must stay visible.** A wasm panic reaches JS as a bare
+  `RuntimeError: unreachable` with no message, and the page catches errors
+  around drawing and goes on, so a panic in the render path used to be silent
+  while the WebGL framebuffer kept presenting the last finished frame (stale
+  text that no longer matches the terminal state). `install_panic_hook` in
+  `client/src/exports.rs` logs message + source location through
+  `krust_console_log` on every wasm build; `init` also panics with the
+  underlying `TerminalState::new` error rather than a generic string. Keep new
+  entry points calling `install_panic_hook`, and keep real error text in
+  `unwrap_or_else`/`expect` messages.
 - **Glyph atlas:** no font is embedded and no font crate is linked. The
   WebGL2 atlas is RGBA (colour emoji) and baked with the browser's own Canvas
   2D `fillText`: fixed Unicode ranges in regular style at init, plus
@@ -111,13 +111,14 @@ Krust is a Rust terminal emulator with a two-crate workspace:
   it would deepen the very lag it is avoiding, and the PTY can stall), only the
   canvas work is skipped. `document.hidden` and `document.visibilityState`
   disagree in the background tab, so the former is the one to test. Coming
-  back — `visibilitychange`, `focus`, or an `IntersectionObserver` fire — calls
-  `repaintOnReturn()`, which rebuilds WebGL if the context was lost and then
-  `repaint()`s. A `"Reset"` control frame calls `reset_terminal`, which
-  replaces the whole `Core`; without that the replayed log lands on top of the
-  old screen. Keep `handleIncoming` and
-  `handleWsData` at the shared init scope, not nested in the socket closure:
-  the `wsQueue` flush needs them before the socket exists.
+  back (`visibilitychange`, `focus`, or an `IntersectionObserver` fire) calls
+  `repaintOnReturn()`, which rebuilds WebGL and `repaint()`s. A `Reset`
+  control frame calls `reset_terminal`, which replaces the whole `Core`;
+  without that the replayed log lands on top of the old screen. Until `Live`
+  the page throws away query replies, clipboard requests and bells: they are
+  old output's.
+- **Exit is not a disconnect.** After `Exit` the page must not reconnect, or it
+  would start a new shell behind the user's back; Enter does.
 - **Cursor visibility, styles, and synchronized output.** Both renderers take
   the cursor from `Core::painted_cursor`, which returns nothing while DECTCEM
   (`CSI ? 25 l`) hides it: TUIs bracket every frame with `?25l`/`?25h`, so
@@ -142,7 +143,7 @@ Krust is a Rust terminal emulator with a two-crate workspace:
   in `query.rs` are the single source for those. An unterminated or
   non-hex XTGETTCAP body is deliberately not answered, rather than guessed at.
 - **Copying to the clipboard is the browser's, not ours.** `copyToClipboard`
-  in `server.html` is the single writer for every copy path (selection drag,
+  in `js/status.js` is the single writer for every copy path (selection drag,
   touchend, Ctrl+C, and OSC 52), and it is deliberately not `try`/`catch`:
   `navigator.clipboard.writeText` returns a *promise that rejects* instead of
   throwing, so the old bare `try { writeText(); showStatus(...) }` fired the
@@ -168,7 +169,7 @@ Krust is a Rust terminal emulator with a two-crate workspace:
   The base64 payload is kept encoded on purpose: `atob` and `TextDecoder` in
   the page know the browser's text conventions, and `from_utf8_lossy` on the
   Rust side would mangle binary clipboard content.
-- **Pointer shape (`cursorFor` in `server.html`).** First match wins: the
+- **Pointer shape (`cursorFor` in `js/pointer.js`).** First match wins: the
   app's `OSC 22` request (`default` counts as none; cleared on alt-screen exit
   and reset), a hand over a link (`OSC 8`, else `url_at` in `links.rs`), the
   arrow while the app tracks the mouse (I-beam with Shift), else the I-beam
@@ -176,6 +177,11 @@ Krust is a Rust terminal emulator with a two-crate workspace:
 - **A click on a link is krust's.** It opens on release (`http`, `https`,
   `mailto` only) and a mouse-tracking app never sees it, or it would open the
   link too. Dragging off the link hands the app the withheld press.
+- **Leave the browser its keys.** Paste (Ctrl+V, Ctrl+Shift+V, Shift+Insert,
+  Cmd+V) must reach the browser so its `paste` event fires: that needs no
+  clipboard permission and works over plain http. `key_to_bytes` returns
+  nothing for Meta chords and the zoom keys, and Ctrl+wheel zooms. IME, dead
+  keys and mobile keyboards type into the hidden `#keyboard` textarea.
 - **The text cursor follows glyphs, not the canvas.** `#terminal-canvas` has
   no blanket `cursor: text`; `cursorFor` asks `cell_has_text`
   instead. Two reasons it cannot be simpler: the grid is centered in a canvas
@@ -201,8 +207,8 @@ Krust is a Rust terminal emulator with a two-crate workspace:
   into `target/wasm/` (alongside the main workspace target) when stale,
   so a plain `cargo build`/`cargo run` suffices (skip with
   `KRUST_SKIP_WASM_BUILD=1`). No wasm-bindgen CLI or JS glue is required.
-  The server embeds all client assets (`server.html`, `krust_runtime.js`, and
-  the wasm) into the binary, so a single-compiled `krust` executable is fully
+  The server embeds all client assets (`server.html`, `js/`,
+  `krust_runtime.js`, and the wasm) into the binary, so a single-compiled `krust` executable is fully
   self-contained and needs no extra files at install time. A failed WASM build
   fails the whole build.
 
@@ -285,7 +291,7 @@ the `krust` FFI registry.
 | `process_bytes(bytes_ptr, bytes_len)` | Feed PTY output to the parser; draws nothing (i32) |
 | `take_replies()` | Query replies produced while parsing (boxed pair) |
 | `take_title()` | Latest `OSC 0`/`2` title not yet taken, else "" (boxed pair) |
-| `render()` / `repaint()` | Draw the current view |
+| `render()` / `repaint()` | Draw the current view (the page uses `repaint` only when the canvas may have lost its content) |
 | `rebuild_webgl()` | Free and recreate the WebGL2 renderer (i32 result) |
 | `blink_tick()` | Advance the blink phase; `1` when the screen should change (i32) |
 | `sync_pending()` | `1` while the `?2026` sync gate withholds bytes (i32) |
@@ -295,7 +301,7 @@ the `krust` FFI registry.
 | `set_selection(start_row, start_col, end_row, end_col)` | Set selection range |
 | `selected_text()` | Extract selected text (boxed pair) |
 | `clear_selection()` | Clear active selection |
-| `handle_click(x, y)` | Clear selection, return clicked cell (boxed pair) |
+| `handle_click(x, y)` | Clear selection, return clicked cell (boxed pair; unused by the page) |
 | `hyperlink_at(row, col)` | Link under a cell: `OSC 8`, else a plain address (boxed pair) |
 | `pointer_shape()` | CSS cursor name requested by `OSC 22`, or "" (boxed pair) |
 | `cell_has_text(row, col)` | `1` when the cell holds a glyph (i32) |
@@ -318,12 +324,15 @@ cargo test -p terminal-client   # WASM client only
 ```
 
 WASM client host unit tests run with plain `cargo test -p terminal-client`.
-Browser verification (headless Chromium + Firefox) is in
-`client/res/render-check.sh` and `client/res/smoke-test.sh`.
+The page has browser tests, which start their own server (port 3997) and
+headless Firefox (debugging port 9336):
+
+```bash
+cargo build && client/res/browser-check.ts [name filter]
+```
 
 ---
 
-## Roadmap
+## Open work
 
-See `TASKS.md` for the implementation plan. Phase 4 (migration & deprecation)
-is complete; the WASM path is the primary implementation.
+See `TASKS.md`.

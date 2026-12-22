@@ -1,8 +1,8 @@
 // Client keyboard input mapping.
 //
-// Maps browser keyboard events to raw bytes written to the PTY. Follows the
-// mapping table in `NOTES.md`: Ctrl+letter → control code, arrows → CSI
-// sequences, F-keys → `CSI N~`, Alt+char → `ESC char`.
+// Maps browser keyboard events to raw bytes written to the PTY, the way xterm
+// does: Ctrl+letter → control code, arrows → CSI sequences, F-keys → `CSI N~`,
+// Alt+char → `ESC char`.
 
 /// Encode the standard xterm modifier parameter (1 + shift 1 + alt 2 + ctrl 4).
 ///

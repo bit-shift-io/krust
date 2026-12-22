@@ -1,41 +1,41 @@
 # krust 🦐
 
-A fast, single-binary web terminal emulator built in Rust. Spawns a system shell
-in a PTY and streams raw bytes over WebSocket to a Rust/WASM client that renders
-the terminal on a Canvas 2D surface.
+A fast, single-binary web terminal emulator built in Rust. It runs a shell in a
+PTY and streams its output over a WebSocket to a Rust/WASM client that draws
+the terminal with WebGL2, or Canvas 2D where that is unavailable.
 
 > **Name origin:** A blend of **kr**ill (small sea crustaceans) and R**ust**.
 
----
-
 ## Features
 
-* **Canvas 2D Rendering:** Native Canvas 2D glyph rendering with DPR scaling for crisp text.
-* **Truecolor Support:** Native support for 24-bit color (`COLORTERM=truecolor`).
-* **VT100 Parser:** ANSI escape sequences parsed client-side via the `vt100` crate compiled to WASM.
-* **Smart Zoom:** `Ctrl + MouseWheel` scales font size without breaking TUI mouse tracking.
-* **Dynamic Tab Titles:** Updates browser tab names dynamically using OSC escape sequences.
-* **WebSocket Binary Pipeline:** Raw PTY bytes streamed as `ArrayBuffer` frames (no JSON framing for output).
-* **Backpressure:** Bounded per-client byte budget with coalescing on lag.
-* **No wasm-bindgen CLI:** Raw WASM module loaded via `WebAssembly.instantiateStreaming`; offline builds work without network access.
+* **Terminals persist:** closing or reloading the page leaves the shell running,
+  and a menu lists the running ones.
+* **Rendering:** truecolor, text attributes, wide characters, emoji, box
+  drawing, cursor styles and synchronized output.
+* **Input:** xterm key and mouse reporting, IME and dead keys, bracketed paste,
+  touch (swipe to scroll, long press to select).
+* **Integration:** tab titles, `OSC 8` and plain links, `OSC 52` copy (turn off
+  with `?clipboard=0`), focus reporting.
+* **No wasm-bindgen CLI:** the raw WASM module is loaded by a small hand-written
+  runtime, and everything is embedded in one binary.
 
----
+## Quick start
 
-## Quick Start
+Needs Rust with the `wasm32-unknown-unknown` target
+(`rustup target add wasm32-unknown-unknown`).
 
 ```bash
-# Clone & build (build.rs compiles the WASM client into target/wasm/; all assets are then embedded)
-git clone https://github.com/your-username/krust.git
+git clone https://github.com/bit-shift-io/krust.git
 cd krust
 cargo build --release
-
-# Run (single self-contained binary; no other files needed)
 ./target/release/krust
 ```
 
-Open http://localhost:3000 in your browser.
+Open <http://localhost:3000>. `?s=<name>` picks a terminal, `?dir=<path>` sets
+where a new one starts, `?r=gl` or `?r=2d` forces a renderer.
 
----
+Copying and middle-click paste use the browser's clipboard API, which exists
+only over https or on localhost. Ctrl+V and Ctrl+Shift+V paste everywhere.
 
 ## Configuration
 
@@ -51,75 +51,25 @@ krust reads `$XDG_CONFIG_HOME/bitshift/krust/config.json` (falling back to
 ```
 
 All three fields are optional and default to the values above. **This file is
-the only source of `host` and `port`** — the `HOST` and `PORT` environment
-variables are deliberately not consulted, because `HOST` is set by default in
-some shells and would silently override a file the settings UI had just
-written. Grit's settings page maintains `host` for you.
+the only source of `host` and `port`**: the `HOST` and `PORT` environment
+variables are not consulted, because `HOST` is set by default in some shells.
+Grit's settings page maintains `host` for you.
 
 `host` is the security boundary: `127.0.0.1` restricts krust to this machine,
-while `0.0.0.0` makes the terminal — a shell — reachable by anything on the
-network. With a non-loopback `host`, `allowed_origins` is ignored and every
-WebSocket origin is accepted, since there is no meaningful same-origin check
-left to make; on loopback the list above is enforced.
+while `0.0.0.0` makes the terminal, a shell, reachable by anything on the
+network. There is no authentication.
 
----
-
-## Architecture
-
-```
-┌────────────────────────────────────────────────────────┐
-│                    Browser Client                      │
-│  ┌───────────────────────┐   ┌──────────────────────┐  │
-│  │ HTML5 Canvas (Rust/WASM) │   │ Transparent DOM Layer│  │
-│  │  Canvas 2D Glyph Render  │   │ (Text Selection /    │  │
-│  │  (vt100 parser)          │   │  Clipboard Copy/Paste│  │
-│  └───────────────────────┘   └──────────────────────/  │
-│                                                      │
-│  Binary WebSocket (ArrayBuffer)                      │
-└───────────────────────▲──────────────────────────────┘
-                        │
-                        │ Binary frames (VT100 ANSI bytes)
-┌──────────────────────────▼─────────────────────────────┐
-│                    Rust Server    │
-│                                                      │
-│   ┌───────────────┐         ┌───────────────────────┐  │
-│   │ Axum WebSocket │◄───────►│    portable-pty       │  │
-│   └───────────────┘         └───────────────────────┘  │
-│                                     │                  │
-│                              (Spawns System Shell)     │
-└────────────────────────────────────────────────────────┘
-```
-
-### Workspace
-
-```
-krust/
-├── Cargo.toml              # Workspace manifest
-├── server/                 # PTY server crate
-│   ├── Cargo.toml
-│   └── src/main.rs
-├── client/                 # WASM client crate
-│   ├── Cargo.toml
-│   ├── src/                # lib.rs, exports.rs, state.rs, renderer.rs, ffi.rs, …
-│   └── res/                # HTML pages, krust_runtime.js, test harness
-```
-
-The WebGL2 renderer bakes its glyph atlas with the browser's own Canvas 2D text
-engine (the same font stack the 2D fallback paints with), so no font files are
-bundled and missing glyphs resolve through the browser's normal font fallback.
-Codepoints outside the pre-baked ranges (CJK, emoji, …) are rasterized on demand
-into a dynamic atlas region with LRU eviction, so the WebGL2 path covers the
-full Unicode range.
-
----
+A web page may open a terminal only if its origin is in `allowed_origins`, is
+this machine on the configured port, or (on a non-loopback `host`) is the page
+krust itself served. `allowed_origins` also says which sites may frame it.
 
 ## Development
 
-```bash
-# Build & run (build.rs compiles the WASM client into target/wasm/ when stale; then
-# server.html, krust_runtime.js and the wasm are embedded into the binary)
-cargo run --release
+See [ARCHITECTURE.md](ARCHITECTURE.md) for the layout.
 
-# Run tests
-cargo test
+```bash
+cargo run --release              # build.rs rebuilds the WASM client when stale
+cargo test --workspace
+cargo clippy --workspace --all-targets
+cargo build && client/res/browser-check.ts   # browser tests: deno and Firefox
 ```
