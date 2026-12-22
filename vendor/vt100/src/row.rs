@@ -4,14 +4,28 @@ use crate::term::BufWrite as _;
 pub struct Row {
     cells: Vec<crate::Cell>,
     wrapped: bool,
+    id: u64,
 }
+
+/// Ids stay with a row as it moves, so an embedder can follow a line of text.
+static NEXT_ID: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
 
 impl Row {
     pub fn new(cols: u16) -> Self {
         Self {
             cells: vec![crate::Cell::new(); usize::from(cols)],
             wrapped: false,
+            id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         }
+    }
+
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    pub fn all_cells(&self) -> &[crate::Cell] {
+        &self.cells
     }
 
     fn cols(&self) -> u16 {
@@ -73,6 +87,12 @@ impl Row {
     pub fn resize(&mut self, len: u16, cell: crate::Cell) {
         self.cells.resize(usize::from(len), cell);
         self.wrapped = false;
+        // Narrowing may have cut a wide character in half.
+        if let Some(last) = self.cells.last_mut() {
+            if last.is_wide() {
+                last.clear(*last.attrs());
+            }
+        }
     }
 
     pub fn wrap(&mut self, wrap: bool) {

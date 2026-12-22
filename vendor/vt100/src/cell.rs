@@ -1,7 +1,8 @@
 use unicode_width::UnicodeWidthChar as _;
 
-// chosen to make the size of the cell struct 32 bytes
-const CONTENT_BYTES: usize = 22;
+// chosen to make the size of the cell struct 40 bytes, with room for a joined
+// emoji sequence
+const CONTENT_BYTES: usize = 28;
 
 const IS_WIDE: u8 = 0b1000_0000;
 const IS_WIDE_CONTINUATION: u8 = 0b0100_0000;
@@ -13,8 +14,11 @@ pub struct Cell {
     contents: [u8; CONTENT_BYTES],
     len: u8,
     attrs: crate::attrs::Attrs,
+    /// Hyperlink id set by the embedder, 0 for none. Not part of equality:
+    /// it changes nothing about how the cell is drawn or dumped.
+    link: u16,
 }
-const _: () = assert!(std::mem::size_of::<Cell>() == 32);
+const _: () = assert!(std::mem::size_of::<Cell>() == 40);
 
 impl PartialEq<Self> for Cell {
     fn eq(&self, other: &Self) -> bool {
@@ -35,6 +39,7 @@ impl Cell {
             contents: Default::default(),
             len: 0,
             attrs: crate::attrs::Attrs::default(),
+            link: 0,
         }
     }
 
@@ -50,11 +55,12 @@ impl Cell {
         // have to look at the first character
         self.set_wide(c.width().unwrap_or(1) > 1);
         self.attrs = a;
+        self.link = 0;
     }
 
     pub(crate) fn append(&mut self, c: char) {
         let len = self.len();
-        if len >= CONTENT_BYTES - 4 {
+        if len.max(1) + c.len_utf8() > CONTENT_BYTES {
             return;
         }
         if len == 0 {
@@ -76,6 +82,24 @@ impl Cell {
     pub(crate) fn clear(&mut self, attrs: crate::attrs::Attrs) {
         self.len = 0;
         self.attrs = attrs;
+        self.link = 0;
+    }
+
+    pub(crate) fn set_hyperlink(&mut self, link: u16) {
+        self.link = link;
+    }
+
+    /// The id passed to [`Screen::set_hyperlink`](crate::Screen::set_hyperlink)
+    /// when this cell was written, or 0.
+    #[must_use]
+    pub fn hyperlink(&self) -> u16 {
+        self.link
+    }
+
+    /// Returns whether the cell should be struck through.
+    #[must_use]
+    pub fn strikethrough(&self) -> bool {
+        self.attrs.strikethrough()
     }
 
     /// Returns the text contents of the cell.

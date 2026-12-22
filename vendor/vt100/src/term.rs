@@ -120,6 +120,7 @@ pub struct Attrs {
     italic: Option<bool>,
     underline: Option<bool>,
     inverse: Option<bool>,
+    strikethrough: Option<bool>,
 }
 
 impl Attrs {
@@ -148,6 +149,11 @@ impl Attrs {
         self
     }
 
+    pub fn strikethrough(mut self, strikethrough: bool) -> Self {
+        self.strikethrough = Some(strikethrough);
+        self
+    }
+
     pub fn inverse(mut self, inverse: bool) -> Self {
         self.inverse = Some(inverse);
         self
@@ -164,6 +170,7 @@ impl BufWrite for Attrs {
             && self.italic.is_none()
             && self.underline.is_none()
             && self.inverse.is_none()
+            && self.strikethrough.is_none()
         {
             return;
         }
@@ -263,6 +270,14 @@ impl BufWrite for Attrs {
                 write_param!(7);
             } else {
                 write_param!(27);
+            }
+        }
+
+        if let Some(strikethrough) = self.strikethrough {
+            if strikethrough {
+                write_param!(9);
+            } else {
+                write_param!(29);
             }
         }
 

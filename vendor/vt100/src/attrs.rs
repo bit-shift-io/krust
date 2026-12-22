@@ -20,6 +20,7 @@ const TEXT_MODE_DIM: u8 = 0b0000_0010;
 const TEXT_MODE_ITALIC: u8 = 0b0000_0100;
 const TEXT_MODE_UNDERLINE: u8 = 0b0000_1000;
 const TEXT_MODE_INVERSE: u8 = 0b0001_0000;
+const TEXT_MODE_STRIKE: u8 = 0b0010_0000;
 
 #[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Attrs {
@@ -91,6 +92,18 @@ impl Attrs {
         }
     }
 
+    pub fn strikethrough(&self) -> bool {
+        self.mode & TEXT_MODE_STRIKE != 0
+    }
+
+    pub fn set_strikethrough(&mut self, strike: bool) {
+        if strike {
+            self.mode |= TEXT_MODE_STRIKE;
+        } else {
+            self.mode &= !TEXT_MODE_STRIKE;
+        }
+    }
+
     pub fn write_escape_code_diff(
         &self,
         contents: &mut Vec<u8>,
@@ -137,6 +150,12 @@ impl Attrs {
             attrs
         } else {
             attrs.inverse(self.inverse())
+        };
+
+        let attrs = if self.strikethrough() == other.strikethrough() {
+            attrs
+        } else {
+            attrs.strikethrough(self.strikethrough())
         };
 
         attrs.write_buf(contents);

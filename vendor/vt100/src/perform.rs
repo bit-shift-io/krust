@@ -2,9 +2,14 @@ const BASE64: &[u8] =
     b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=";
 const CLIPBOARD_SELECTOR: &[u8] = b"cpqs01234567";
 
+/// Longest device control string handed to the callbacks.
+const MAX_DCS: usize = 4096;
+
 pub struct WrappedScreen<CB: crate::callbacks::Callbacks = ()> {
     pub screen: crate::screen::Screen,
     pub callbacks: CB,
+    /// Intermediates, final byte and data of the control string being read.
+    dcs: Option<(Vec<u8>, char, Vec<u8>)>,
 }
 
 impl WrappedScreen<()> {
@@ -26,6 +31,7 @@ impl<CB: crate::callbacks::Callbacks> WrappedScreen<CB> {
                 scrollback_len,
             ),
             callbacks,
+            dcs: None,
         }
     }
 }
@@ -35,7 +41,7 @@ impl<CB: crate::callbacks::Callbacks> vte::Perform for WrappedScreen<CB> {
         if c == '\u{fffd}' || ('\u{80}'..'\u{a0}').contains(&c) {
             self.callbacks.unhandled_char(&mut self.screen, c);
         } else {
-            self.screen.text(c);
+            self.screen.print(c);
         }
     }
 
@@ -48,15 +54,16 @@ impl<CB: crate::callbacks::Callbacks> vte::Perform for WrappedScreen<CB> {
             11 => self.screen.vt(),
             12 => self.screen.ff(),
             13 => self.screen.cr(),
-            // we don't implement shift in/out alternate character sets, but
-            // it shouldn't count as an "error"
-            14 | 15 => {}
+            14 => self.screen.shift(true),
+            15 => self.screen.shift(false),
             _ => self.callbacks.unhandled_control(&mut self.screen, b),
         }
     }
 
     fn esc_dispatch(&mut self, intermediates: &[u8], _ignore: bool, b: u8) {
-        if let Some(i) = intermediates.first() {
+        if let ([i @ (b'(' | b')')], _) = (intermediates, b) {
+            self.screen.designate(usize::from(*i == b')'), b == b'0');
+        } else if let Some(i) = intermediates.first() {
             self.callbacks.unhandled_escape(
                 &mut self.screen,
                 Some(*i),
@@ -70,7 +77,15 @@ impl<CB: crate::callbacks::Callbacks> vte::Perform for WrappedScreen<CB> {
                 b'=' => self.screen.deckpam(),
                 b'>' => self.screen.deckpnm(),
                 b'M' => self.screen.ri(),
-                b'c' => self.screen.ris(),
+                b'c' => {
+                    self.screen.ris();
+                    self.callbacks.reset(&mut self.screen);
+                }
+                b'D' => self.screen.lf(),
+                b'E' => {
+                    self.screen.cr();
+                    self.screen.lf();
+                }
                 b'g' => self.callbacks.visual_bell(&mut self.screen),
                 _ => {
                     self.callbacks.unhandled_escape(
@@ -110,7 +125,17 @@ impl<CB: crate::callbacks::Callbacks> vte::Perform for WrappedScreen<CB> {
                 'E' => self.screen.cnl(canonicalize_params_1(params, 1)),
                 'F' => self.screen.cpl(canonicalize_params_1(params, 1)),
                 'G' => self.screen.cha(canonicalize_params_1(params, 1)),
-                'H' => self.screen.cup(canonicalize_params_2(params, 1, 1)),
+                'H' | 'f' => {
+                    self.screen.cup(canonicalize_params_2(params, 1, 1));
+                }
+                'I' => self.screen.cht(canonicalize_params_1(params, 1)),
+                'Z' => self.screen.cbt(canonicalize_params_1(params, 1)),
+                'a' => self.screen.cuf(canonicalize_params_1(params, 1)),
+                '`' => self.screen.cha(canonicalize_params_1(params, 1)),
+                'b' => self.screen.rep(canonicalize_params_1(params, 1)),
+                // With parameters these mean something else (DECSLRM).
+                's' if no_params(params) => self.screen.decsc(),
+                'u' if no_params(params) => self.screen.decrc(),
                 'J' => self
                     .screen
                     .ed(canonicalize_params_1(params, 0), unhandled),
@@ -195,6 +220,35 @@ impl<CB: crate::callbacks::Callbacks> vte::Perform for WrappedScreen<CB> {
         }
     }
 
+    fn hook(
+        &mut self,
+        _params: &vte::Params,
+        intermediates: &[u8],
+        _ignore: bool,
+        action: char,
+    ) {
+        self.dcs = Some((intermediates.to_vec(), action, Vec::new()));
+    }
+
+    fn put(&mut self, byte: u8) {
+        if let Some((_, _, data)) = &mut self.dcs {
+            if data.len() < MAX_DCS {
+                data.push(byte);
+            }
+        }
+    }
+
+    fn unhook(&mut self) {
+        if let Some((intermediates, action, data)) = self.dcs.take() {
+            self.callbacks.dcs(
+                &mut self.screen,
+                &intermediates,
+                action,
+                &data,
+            );
+        }
+    }
+
     fn osc_dispatch(&mut self, params: &[&[u8]], _bel_terminated: bool) {
         match params {
             [b"0", s] => {
@@ -236,6 +290,10 @@ impl<CB: crate::callbacks::Callbacks> vte::Perform for WrappedScreen<CB> {
             }
         }
     }
+}
+
+fn no_params(params: &vte::Params) -> bool {
+    params.len() == 1 && params.iter().next() == Some(&[0])
 }
 
 fn canonicalize_params_1(params: &vte::Params, default: u16) -> u16 {

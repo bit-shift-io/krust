@@ -62,6 +62,30 @@ pub struct Screen {
     modes: u8,
     mouse_protocol_mode: MouseProtocolMode,
     mouse_protocol_encoding: MouseProtocolEncoding,
+
+    charsets: Charsets,
+    saved_charsets: Charsets,
+    /// The last graphic character, for `CSI b`.
+    last_char: Option<char>,
+    hyperlink: u16,
+}
+
+/// Which of G0/G1 hold DEC line drawing, and whether G1 is shifted in.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+struct Charsets {
+    graphics: [bool; 2],
+    shifted: bool,
+}
+
+/// A row of the screen or of its history.
+#[derive(Copy, Clone, Debug)]
+pub struct Line<'a> {
+    /// Cells, at the width the row had when it left the screen.
+    pub cells: &'a [crate::Cell],
+    /// Whether the text continues on the next row.
+    pub wrapped: bool,
+    /// Stays with the row as it moves.
+    pub id: u64,
 }
 
 impl Screen {
@@ -81,6 +105,11 @@ impl Screen {
             modes: 0,
             mouse_protocol_mode: MouseProtocolMode::default(),
             mouse_protocol_encoding: MouseProtocolEncoding::default(),
+
+            charsets: Charsets::default(),
+            saved_charsets: Charsets::default(),
+            last_char: None,
+            hyperlink: 0,
         }
     }
 
@@ -89,6 +118,51 @@ impl Screen {
         self.grid.set_size(crate::grid::Size { rows, cols });
         self.alternate_grid
             .set_size(crate::grid::Size { rows, cols });
+    }
+
+    /// The row `line` rows below the top of the view; negative is history
+    /// and rows past the view are reachable while scrolled back.
+    #[must_use]
+    pub fn line(&self, line: i64) -> Option<Line<'_>> {
+        self.grid().line(line).map(|row| Line {
+            cells: row.all_cells(),
+            wrapped: row.wrapped(),
+            id: row.id(),
+        })
+    }
+
+    /// Where the row with `id` is now, as a [`line`](Self::line) number.
+    #[must_use]
+    pub fn line_of_id(&self, id: u64) -> Option<i64> {
+        self.grid().line_of_id(id)
+    }
+
+    /// The number of rows in the scrollback.
+    #[must_use]
+    pub fn scrollback_filled(&self) -> usize {
+        self.grid().scrollback_filled()
+    }
+
+    /// The cursor position as `CSI 6 n` reports it: zero based, relative to
+    /// the scroll region in origin mode, and never past the last column.
+    #[must_use]
+    pub fn cursor_report(&self) -> (u16, u16) {
+        let grid = self.grid();
+        let pos = grid.pos();
+        let top = if grid.origin_mode() {
+            grid.scroll_region().0
+        } else {
+            0
+        };
+        (
+            pos.row.saturating_sub(top),
+            pos.col.min(grid.size().cols - 1),
+        )
+    }
+
+    /// Tag cells written from now on with `id`; 0 stops tagging.
+    pub fn set_hyperlink(&mut self, id: u16) {
+        self.hyperlink = id;
     }
 
     /// Returns the current size of the terminal.
@@ -254,8 +328,37 @@ impl Screen {
 
     fn write_contents_formatted(&self, contents: &mut Vec<u8>) {
         crate::term::HideCursor::new(self.hide_cursor()).write_buf(contents);
+        // The repaint below needs absolute positions and plain characters.
+        self.write_layout_reset(contents);
         let prev_attrs = self.grid().write_contents_formatted(contents);
         self.attrs.write_escape_code_diff(contents, &prev_attrs);
+        self.write_layout(contents);
+    }
+
+    fn write_layout_reset(&self, contents: &mut Vec<u8>) {
+        if self.grid().origin_mode() {
+            contents.extend_from_slice(b"\x1b[?6l");
+        }
+        let (top, bottom) = self.grid().scroll_region();
+        if top != 0 || bottom != self.grid().size().rows - 1 {
+            contents.extend_from_slice(b"\x1b[r");
+        }
+        if self.charsets != Charsets::default() {
+            contents.extend_from_slice(b"\x1b(B\x1b)B\x0f");
+        }
+    }
+
+    fn write_layout(&self, contents: &mut Vec<u8>) {
+        self.grid().write_region_formatted(contents, self.attrs);
+        if self.charsets.graphics[0] {
+            contents.extend_from_slice(b"\x1b(0");
+        }
+        if self.charsets.graphics[1] {
+            contents.extend_from_slice(b"\x1b)0");
+        }
+        if self.charsets.shifted {
+            contents.push(0x0e);
+        }
     }
 
     /// Returns the formatted visible contents of the terminal by row,
@@ -319,12 +422,24 @@ impl Screen {
             crate::term::HideCursor::new(self.hide_cursor())
                 .write_buf(contents);
         }
-        let prev_attrs = self.grid().write_contents_diff(
-            contents,
-            prev.grid(),
-            prev.attrs,
-        );
+        prev.write_layout_reset(contents);
+        let grid = prev.grid();
+        let (top, bottom) = grid.scroll_region();
+        let plain;
+        let grid = if grid.origin_mode()
+            || top != 0
+            || bottom != grid.size().rows - 1
+        {
+            plain = grid.without_region();
+            &plain
+        } else {
+            grid
+        };
+        let prev_attrs =
+            self.grid()
+                .write_contents_diff(contents, grid, prev.attrs);
         self.attrs.write_escape_code_diff(contents, &prev_attrs);
+        self.write_layout(contents);
     }
 
     /// Returns a sequence of terminal byte streams sufficient to turn the
@@ -649,7 +764,6 @@ impl Screen {
     }
 
     fn enter_alternate_grid(&mut self) {
-        self.grid_mut().set_scrollback(0);
         self.set_mode(MODE_ALTERNATE_SCREEN);
         self.alternate_grid.allocate_rows();
     }
@@ -661,11 +775,13 @@ impl Screen {
     fn save_cursor(&mut self) {
         self.grid_mut().save_cursor();
         self.saved_attrs = self.attrs;
+        self.saved_charsets = self.charsets;
     }
 
     fn restore_cursor(&mut self) {
         self.grid_mut().restore_cursor();
         self.attrs = self.saved_attrs;
+        self.charsets = self.saved_charsets;
     }
 
     fn set_mode(&mut self, mode: u8) {
@@ -701,22 +817,84 @@ impl Screen {
     }
 }
 
+/// DEC special graphics for `0x5f..=0x7e`.
+const LINE_DRAWING: [char; 32] = [
+    ' ', '◆', '▒', '␉', '␌', '␍', '␊', '°', '±', '␤', '␋', '┘', '┐', '┌', '└',
+    '┼', '⎺', '⎻', '─', '⎼', '⎽', '├', '┤', '┴', '┬', '│', '≤', '≥', 'π', '≠',
+    '£', '·',
+];
+
 impl Screen {
+    pub(crate) fn print(&mut self, c: char) {
+        let graphics =
+            self.charsets.graphics[usize::from(self.charsets.shifted)];
+        let c = match u32::from(c).checked_sub(0x5f) {
+            Some(i) if graphics && i < 32 => LINE_DRAWING[i as usize],
+            _ => c,
+        };
+        if !self.join(c) {
+            self.text(c);
+        }
+    }
+
+    /// Put the next part of a joined emoji into the cell that began it.
+    fn join(&mut self, c: char) -> bool {
+        let skin_tone = ('\u{1f3fb}'..='\u{1f3ff}').contains(&c);
+        if c < '\u{2000}' || c.width().unwrap_or(0) == 0 {
+            return false;
+        }
+        let pos = self.grid().pos();
+        let Some(mut col) = pos.col.checked_sub(1) else {
+            return false;
+        };
+        let cell = |col| {
+            self.grid()
+                .drawing_cell(crate::grid::Pos { row: pos.row, col })
+        };
+        if cell(col).is_some_and(crate::Cell::is_wide_continuation) {
+            col = col.saturating_sub(1);
+        }
+        let joins = cell(col).is_some_and(|prev| {
+            let emoji = prev.is_wide()
+                && prev.contents().chars().next().is_some_and(|first| {
+                    ('\u{2600}'..='\u{27bf}').contains(&first)
+                        || first >= '\u{1f000}'
+                });
+            emoji && (skin_tone || prev.contents().ends_with('\u{200d}'))
+        });
+        if joins {
+            if let Some(prev) = self.grid_mut().drawing_cell_mut(
+                crate::grid::Pos { row: pos.row, col },
+            ) {
+                prev.append(c);
+            }
+        }
+        joins
+    }
+
     pub(crate) fn text(&mut self, c: char) {
         let pos = self.grid().pos();
         let size = self.grid().size();
         let attrs = self.attrs;
+        let link = self.hyperlink;
 
         let width = c.width();
         if width.is_none() && (u32::from(c)) < 256 {
             // don't even try to draw control characters
             return;
         }
-        let width = width
+        let width: u16 = width
             .unwrap_or(1)
             .try_into()
             // width() can only return 0, 1, or 2
             .unwrap();
+        // A wide character has nowhere to go on a one column screen.
+        if width > size.cols {
+            return;
+        }
+        if width > 0 {
+            self.last_char = Some(c);
+        }
 
         // it doesn't make any sense to wrap if the last column in a row
         // didn't already have contents. don't try to handle the case where a
@@ -728,11 +906,18 @@ impl Screen {
         // cells, which i really don't want to do).
         let mut wrap = false;
         if pos.col > size.cols - width {
+            // A wide character that does not fit leaves the last column blank
+            // and still continues the line.
+            let end = if pos.col < size.cols {
+                pos.col - 1
+            } else {
+                size.cols - 1
+            };
             let last_cell = self
                 .grid()
                 .drawing_cell(crate::grid::Pos {
                     row: pos.row,
-                    col: size.cols - 1,
+                    col: end,
                 })
                 // pos.row is valid, since it comes directly from
                 // self.grid().pos() which we assume to always have a valid
@@ -880,6 +1065,7 @@ impl Screen {
                 // that self.grid().pos().col has a valid value.
                 .unwrap();
             cell.set(c, attrs);
+            cell.set_hyperlink(link);
             self.grid_mut().col_inc(1);
             if width > 1 {
                 let pos = self.grid().pos();
@@ -936,6 +1122,7 @@ impl Screen {
                     .unwrap();
                 next_cell.clear(crate::attrs::Attrs::default());
                 next_cell.set_wide_continuation(true);
+                next_cell.set_hyperlink(link);
                 self.grid_mut().col_inc(1);
             }
         }
@@ -987,6 +1174,14 @@ impl Screen {
     // ESC >
     pub(crate) fn deckpnm(&mut self) {
         self.clear_mode(MODE_APPLICATION_KEYPAD);
+    }
+
+    pub(crate) fn designate(&mut self, set: usize, graphics: bool) {
+        self.charsets.graphics[set] = graphics;
+    }
+
+    pub(crate) fn shift(&mut self, shifted: bool) {
+        self.charsets.shifted = shifted;
     }
 
     // ESC M
@@ -1130,6 +1325,29 @@ impl Screen {
         self.grid_mut().erase_cells(count, attrs);
     }
 
+    // CSI b
+    pub(crate) fn rep(&mut self, count: u16) {
+        let (rows, cols) = self.size();
+        let count = usize::from(count).min(usize::from(rows) * usize::from(cols));
+        if let Some(c) = self.last_char {
+            for _ in 0..count {
+                self.text(c);
+            }
+        }
+    }
+
+    // CSI I
+    pub(crate) fn cht(&mut self, count: u16) {
+        for _ in 0..count.min(self.size().1) {
+            self.grid_mut().col_tab();
+        }
+    }
+
+    // CSI Z
+    pub(crate) fn cbt(&mut self, count: u16) {
+        self.grid_mut().col_back_tab(count);
+    }
+
     // CSI d
     pub(crate) fn vpa(&mut self, row: u16) {
         self.grid_mut().row_set(row - 1);
@@ -1147,7 +1365,7 @@ impl Screen {
                 [6] => self.grid_mut().set_origin_mode(true),
                 [9] => self.set_mouse_mode(MouseProtocolMode::Press),
                 [25] => self.clear_mode(MODE_HIDE_CURSOR),
-                [47] => self.enter_alternate_grid(),
+                [47] | [1047] => self.enter_alternate_grid(),
                 [1000] => {
                     self.set_mouse_mode(MouseProtocolMode::PressRelease);
                 }
@@ -1186,6 +1404,12 @@ impl Screen {
                 [25] => self.set_mode(MODE_HIDE_CURSOR),
                 [47] => {
                     self.exit_alternate_grid();
+                }
+                [1047] => {
+                    if self.mode(MODE_ALTERNATE_SCREEN) {
+                        self.alternate_grid.clear();
+                        self.exit_alternate_grid();
+                    }
                 }
                 [1000] => {
                     self.clear_mouse_mode(MouseProtocolMode::PressRelease);
@@ -1264,6 +1488,9 @@ impl Screen {
                 [2] => self.attrs.set_dim(),
                 [3] => self.attrs.set_italic(true),
                 [4] => self.attrs.set_underline(true),
+                [4, style] => self.attrs.set_underline(*style != 0),
+                [9] => self.attrs.set_strikethrough(true),
+                [29] => self.attrs.set_strikethrough(false),
                 [7] => self.attrs.set_inverse(true),
                 [22] => self.attrs.set_normal_intensity(),
                 [23] => self.attrs.set_italic(false),

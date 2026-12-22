@@ -61,6 +61,17 @@ pub trait Callbacks {
         _c: char,
     ) {
     }
+    /// Called after `ESC c` has reset the screen.
+    fn reset(&mut self, _: &mut crate::Screen) {}
+    /// Called with each complete device control string (`ESC P ... ST`).
+    fn dcs(
+        &mut self,
+        _: &mut crate::Screen,
+        _intermediates: &[u8],
+        _action: char,
+        _data: &[u8],
+    ) {
+    }
     /// This callback is called when the terminal receives a OSC sequence
     /// (`\e]`) which is otherwise not implemented.
     fn unhandled_osc(&mut self, _: &mut crate::Screen, _params: &[&[u8]]) {}
