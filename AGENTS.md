@@ -29,6 +29,7 @@ Krust is a Rust terminal emulator with a two-crate workspace:
 | `server/src/info.rs` | Session name/list types for the session menu (title and folder from OSC, loopback `Host` check) |
 | `server/src/replay.rs` | Builds the mirrored-screen ANSI image used on resets (`replay_image`) |
 | `client/src/lib.rs` | WASM terminal: VT100 parser, Canvas 2D renderer, input mapping, selection, tests |
+| `client/src/links.rs` | Finds plain-text `http(s)://` addresses under a cell |
 | `client/src/ffi.rs` | Raw `extern "C"` imports from the `krust` JS module + safe wrappers |
 | `client/res/krust_runtime.js` | Browser-side FFI runtime (`window.KRUST_RUNTIME`); embedded into the server binary (`include_str!` in `handlers.rs`) |
 | `client/res/server.html` | Production HTML served by the server (embedded via `include_str!`) |
@@ -167,8 +168,13 @@ Krust is a Rust terminal emulator with a two-crate workspace:
   The base64 payload is kept encoded on purpose: `atob` and `TextDecoder` in
   the page know the browser's text conventions, and `from_utf8_lossy` on the
   Rust side would mangle binary clipboard content.
+- **Pointer shape (`cursorFor` in `server.html`).** First match wins: the
+  app's `OSC 22` request (`default` counts as none; cleared on alt-screen exit
+  and reset), a hand over a link (`OSC 8`, else `url_at` in `links.rs`), the
+  arrow while the app tracks the mouse (I-beam with Shift), else the I-beam
+  over glyphs only.
 - **The text cursor follows glyphs, not the canvas.** `#terminal-canvas` has
-  no blanket `cursor: text`; the `mousemove` handler asks `cell_has_text`
+  no blanket `cursor: text`; `cursorFor` asks `cell_has_text`
   instead. Two reasons it cannot be simpler: the grid is centered in a canvas
   that is usually larger than it, so most of the surface is outside the grid
   (and `cellFromPoint` *clamps* out-of-range points to the nearest cell, which
@@ -276,6 +282,8 @@ the `krust` FFI registry.
 | `selected_text()` | Extract selected text (boxed pair) |
 | `clear_selection()` | Clear active selection |
 | `handle_click(x, y)` | Clear selection, return clicked cell (boxed pair) |
+| `hyperlink_at(row, col)` | Link under a cell: `OSC 8`, else a plain address (boxed pair) |
+| `pointer_shape()` | CSS cursor name requested by `OSC 22`, or "" (boxed pair) |
 | `cell_has_text(row, col)` | `1` when the cell holds a glyph (i32) |
 | `scroll_to*`, `scroll_offset`, `scrollback_len`, `selection_mode` | Scrollback/selection introspection |
 | `is_alt_screen()` | `1` while the parser owns the alternate screen (alt buffer) |
