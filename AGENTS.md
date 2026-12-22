@@ -25,6 +25,7 @@ Krust is a Rust terminal emulator with a two-crate workspace:
 |---|---|
 | `server/src/main.rs` | Axum router + CORS layer, tests |
 | `server/src/session.rs` | PTY session management (spawn, scrollback history, broadcast fan-out) |
+| `server/src/history.rs` | Retained output log, sequence-boundary splitting, resync planning |
 | `server/src/handlers.rs` | HTTP/WS handler layer; embeds the client HTML, runtime JS, and WASM |
 | `server/src/info.rs` | Session name/list types for the session menu (title and folder from OSC, loopback `Host` check) |
 | `server/src/replay.rs` | Builds the mirrored-screen ANSI image used on resets (`replay_image`) |
@@ -194,13 +195,17 @@ Krust is a Rust terminal emulator with a two-crate workspace:
   serves cross-origin requests from the Grit web UI (running on
   `localhost:5000`). Kept deliberately: hand-rolling this saves exactly one
   crate and risks preflight correctness.
+- **WebSocket `Origin`:** `allowed_origins` and loopback on the configured port
+  are always accepted; a LAN bind also accepts an origin matching the request
+  `Host`. `/` sends `frame-ancestors` for self and `allowed_origins`.
 - **Build:** `server/build.rs` runs `cargo build --release --target wasm32-unknown-unknown`
   into `target/wasm/` (alongside the main workspace target) when stale,
   so a plain `cargo build`/`cargo run` suffices (skip with
   `KRUST_SKIP_WASM_BUILD=1`). No wasm-bindgen CLI or JS glue is required.
   The server embeds all client assets (`server.html`, `krust_runtime.js`, and
   the wasm) into the binary, so a single-compiled `krust` executable is fully
-  self-contained and needs no extra files at install time.
+  self-contained and needs no extra files at install time. A failed WASM build
+  fails the whole build.
 
 ---
 
@@ -219,7 +224,14 @@ Krust is a Rust terminal emulator with a two-crate workspace:
 - Binary frames (`ArrayBuffer`) containing raw PTY output bytes.
 - On connect, the server sends `{"type":"Reset"}`, then replays the session's
   scrollback history (up to 512 KB) as a sequence of ≤16 KB binary frames,
-  then a **screen image** (see below) that repaints the true visible screen.
+  then a **screen image** (see below) that repaints the true visible screen,
+  then `{"type":"Live"}`. The server first waits up to 500 ms for the client's
+  `Resize`, so the replay is laid out at the right size.
+- `{"type":"Exit"}` (text frame) means the shell exited: the server closes the
+  socket and drops the session. Spawn failures and a full session table are
+  reported the same way, with the reason as terminal output.
+- Sizes are clamped to 2..=1000 rows and columns. At 32 sessions only one with
+  no connection is evicted, least recently active first.
 - `{"type":"Reset"}` (text frame) tells the client to drop its parser state
   before the log that follows. See the resync notes below.
 - **Mirror + screen image, not log replay.** Replaying a *trimmed* byte log
@@ -237,13 +249,12 @@ Krust is a Rust terminal emulator with a two-crate workspace:
 - **Resync, not replay.** The client's `vt100` parser is stateful, so it can
   only consume a contiguous, duplicate-free byte stream. The server tags every
   frame with the absolute `StreamOffset` it starts at and tracks a per-client
-  `sent_upto`; any gap (a dropped broadcast frame, an exceeded `ByteBudget`, a
-  `Lagged` receiver) is healed by resending only the missing tail from the
+  `sent_upto`; any gap (a dropped broadcast frame, a `Lagged` receiver) is healed by resending only the missing tail from the
   512 KB log, never the whole log. The old behavior — drop the queue, then
   replay all of history on top of what the client already parsed — both
   duplicated bytes and restarted the parser mid-escape-sequence, which is what
   painted literal tails like `;255m` and `25h` into the grid. Never reintroduce
-  it. `resync_plan` is the pure function that decides between
+  it. `History::resync` decides between
   `UpToDate`/`Tail`/`FullReset`.
 - **A client that never catches up gets restarted.** A stalled tab cannot be
   brought up to date with tails forever: each catch-up is overtaken by new
@@ -252,12 +263,12 @@ Krust is a Rust terminal emulator with a two-crate workspace:
   `ResyncStreak` escalates to `FullReset` — `{"type":"Reset"}` plus a screen
   image, which is bounded and always leaves the client parsing a stream
   consistent with its own state. A no-op `UpToDate` pass never increments the
-  streak, so budget bookkeeping alone cannot force a healthy client to reset.
+  streak, so bookkeeping alone cannot force a healthy client to reset.
 - The reset path advances `sent_upto` to the mirror's `upto` (the log tail
-  path uses the log's end), keeping the subsequent live frames contiguous with
+  path by the tail's length), keeping the subsequent live frames contiguous with
   the image — bytes between the two are delivered live, never duplicated.
-- The log is trimmed only at an ESC boundary (falling back to a UTF-8 boundary
-  when no ESC is in range) so a tail replay never orphans half a sequence.
+- Output is published, and the log trimmed, only between escape sequences and
+  UTF-8 characters (`history.rs`), so no replay cuts one in half.
 - `subscribe` happens *before* the history snapshot, otherwise output produced
   in between is in neither copy and the client silently loses it.
 
