@@ -1040,15 +1040,15 @@
             return row;
         }
 
-        // Put `rows` in the panel, touching only the ones that are out of place.
+        // Add and remove rows without moving the ones already shown, which
+        // would blur them.
         function showRows(rows) {
-            const focused = document.activeElement;
-            rows.forEach((row, i) => {
-                if (sessionPanel.children[i] !== row) sessionPanel.insertBefore(row, sessionPanel.children[i] || null);
-            });
-            while (sessionPanel.children.length > rows.length) sessionPanel.lastChild.remove();
-            // Moving a row blurs it.
-            if (document.activeElement !== focused && sessionPanel.contains(focused)) focused.focus();
+            for (const child of [...sessionPanel.children]) {
+                if (!rows.includes(child)) child.remove();
+            }
+            for (const row of rows) {
+                if (!row.isConnected) sessionPanel.append(row);
+            }
         }
 
         async function refreshSessions() {
@@ -1061,7 +1061,10 @@
             } catch (_) {}
             if (poll !== sessionPoll) return;
             if (list) {
-                showRows(list.map(sessionRow));
+                // `sessionRows` keeps the order from when the menu opened, so
+                // nothing jumps under the pointer; new terminals go last.
+                const live = new Set(list.map(sessionRow));
+                showRows([...sessionRows.values()].filter((row) => live.has(row)));
             } else {
                 const message = document.createElement('p');
                 message.textContent = "can't reach server";

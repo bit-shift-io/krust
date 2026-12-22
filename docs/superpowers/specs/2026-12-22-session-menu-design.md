@@ -18,6 +18,8 @@ codes like `?s=61ax`.
 - Clicking outside or pressing Escape closes the menu. While it is open,
   keystrokes don't reach the shell.
 - The list refreshes every 2 seconds while open. Nothing is fetched while closed.
+- The order is set when the menu opens and holds until it is opened again. New
+  terminals join at the bottom.
 - The button is hidden when krust is embedded in another page (Grit).
 
 ## Definitions
