@@ -8,6 +8,8 @@
         html, body { margin: 0; height: 100%; background: #2b2b2b; user-select: none; -webkit-user-select: none; overflow: hidden; }
         canvas { display: block; width: 100%; height: 100%; background: #2b2b2b; touch-action: none; }
         #status { position: fixed; top: 8px; right: 8px; z-index: 10; font: 12px monospace; color: #f0f0f0; background: rgba(0,0,0,0.7); padding: 4px 8px; opacity: 1; transition: opacity 0.5s ease-in-out; }
+        /* Where IME text, dead keys and mobile keyboards type. 16px stops iOS zooming to it. */
+        #keyboard { position: fixed; left: 0; bottom: 0; width: 1px; height: 1px; padding: 0; border: 0; opacity: 0; resize: none; pointer-events: none; font-size: 16px; user-select: text; -webkit-user-select: text; }
         #scrollbar { position: fixed; top: 0; right: 0; width: 10px; height: 100%; z-index: 8; background: rgba(255,255,255,0.06); opacity: 0; transition: opacity 0.2s ease-in-out; }
         #scrollbar.hidden { visibility: hidden; pointer-events: none; }
         #scrollbar:hover, body.scrolling #scrollbar { opacity: 1; }
@@ -29,6 +31,7 @@
 </head>
 <body>
     <canvas id="terminal-canvas"></canvas>
+    <textarea id="keyboard" aria-label="Terminal input" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false"></textarea>
     <div id="scrollbar" class="hidden"><div id="scrollbar-thumb"></div></div>
     <div id="status">connecting...</div>
     <div id="session-menu">
@@ -759,6 +762,32 @@
                 sendInput(bytes);
             }
         });
+
+        // Keys are handled above. What the browser composes (IME, dead keys,
+        // mobile keyboards) lands in the textarea instead.
+        const keyboard = document.getElementById('keyboard');
+        const focusKeyboard = () => keyboard.focus({ preventScroll: true });
+        function sendTyped() {
+            const text = keyboard.value;
+            keyboard.value = '';
+            // Typing while the session menu is open is not for the shell.
+            if (sessionPanel.hidden) sendInput(text.replace(/\n/g, '\r'));
+        }
+        keyboard.addEventListener('input', (e) => { if (!e.isComposing) sendTyped(); });
+        keyboard.addEventListener('compositionend', sendTyped);
+        keyboard.addEventListener('beforeinput', (e) => {
+            // Mobile keyboards report these as edits, not keys.
+            const bytes = { deleteContentBackward: '\x7f', insertLineBreak: '\r' }[e.inputType];
+            if (!bytes || e.isComposing) return;
+            e.preventDefault();
+            sendInput(bytes);
+        });
+        // A click moves focus to the page; take it back. This is also the tap
+        // that opens a mobile keyboard.
+        window.addEventListener('mouseup', (e) => { if (e.target === canvas) focusKeyboard(); });
+        window.addEventListener('focus', focusKeyboard);
+        // Not inside another page, which decides for itself what has focus.
+        if (window.parent === window) focusKeyboard();
 
         // Paste goes out as a single frame. WebSocket/TCP already provide flow
         // control, so interposing a timer only costs time: the old 4 KB-per-16 ms
