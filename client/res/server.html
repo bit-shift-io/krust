@@ -442,49 +442,6 @@
         // PTY output arrives in bursts, and one ping per 250ms is enough for
         // an embedding page that only shows a "there is new output" mark.
         let lastActivityPing = 0;
-        let benchGoal = parseInt(params.get('bench') || '0', 10);
-        let benchMax = 0;
-        let benchSum = 0;
-        let benchN = 0;
-        let benchT0 = 0;
-        let benchAt = 0;
-        let benchHex = 0;
-        let fpsFrames = 0;
-        let fpsAt = 0;
-        let quietTimer = null;
-
-        function benchReset() {
-            benchN = 0;
-            benchMax = 0;
-            benchSum = 0;
-            benchAt = performance.now();
-            quietTimer = null;
-        }
-
-        function benchSample(dt) {
-            if (benchGoal <= 0) return;
-            benchN += 1;
-            if (dt > benchMax) benchMax = dt;
-            benchSum += dt;
-            fpsFrames += 1;
-            const now = performance.now();
-            if (fpsFrames >= 60) {
-                const dt60 = now - fpsAt;
-                if (dt60 > 0) {
-                    console.log('FPS', Math.floor(60000 / dt60));
-                    fpsFrames = 0;
-                    fpsAt = now;
-                }
-            }
-            if (quietTimer) clearTimeout(quietTimer);
-            quietTimer = setTimeout(() => {
-                benchGoal = 0;
-                console.log('BENCH_DONE', JSON.stringify({
-                    n: benchN, maxMs: benchMax, avgMs: benchN > 0 ? benchSum / benchN : 0,
-                    bytesIn: bytesIn, wallMs: performance.now() - benchAt
-                }));
-            }, 600);
-        }
         let reconnectAttempts = 0;
 
         const isMac = navigator.platform.toUpperCase().indexOf('MAC') >= 0;
@@ -665,44 +622,6 @@
         wsQueue = [];
 
         const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-        const st = params.get('selftest');
-        if (st) {
-            // Regression harness for the per-frame `process_bytes` cost: feed a
-            // synthetic trace in 1024-byte chunks (the server's old PTY read
-            // size) and report max/avg ms alongside the scrollback that built
-            // up. Run it at the requested size and at 10x that, because the
-            // cost used to scale with scrollback — the second run must not be
-            // dramatically slower than the first once the clone-per-frame bug
-            // is fixed. `firstMs`/`lastMs` show growth within a single trace.
-            const runSelftest = (rows) => {
-                const line = new TextEncoder().encode('X'.repeat(80) + '\n');
-                const chunk = new Uint8Array(line.length * rows);
-                for (let i = 0; i < rows; i++) chunk.set(line, i * line.length);
-                const t0 = performance.now();
-                let mx = 0, sum = 0, N = 0, firstMs = 0, lastMs = 0;
-                for (let off = 0; off < chunk.length; off += 1024) {
-                    const t = performance.now();
-                    const sub = chunk.subarray(off, Math.min(off + 1024, chunk.length));
-                    const subPtr = alloc(sub.length);
-                    new Uint8Array(mem.buffer, subPtr, sub.length).set(sub);
-                    process_bytes(subPtr, sub.length);
-                    dealloc(subPtr, sub.length);
-                    scheduleRender();
-                    const dt = performance.now() - t;
-                    if (N === 0) firstMs = dt;
-                    lastMs = dt;
-                    if (dt > mx) mx = dt;
-                    sum += dt; N++;
-                }
-                console.log('SELFTEST', JSON.stringify({ rows, gridRows, gridCols, innerW: window.innerWidth, innerH: window.innerHeight, dpr: window.devicePixelRatio, N, maxMs: mx, avgMs: sum / N, firstMs, lastMs, wallMs: performance.now() - t0, bytesIn: bytesIn, scrollbackLen: scrollback_len(), offset: scroll_offset() }));
-            };
-            const base = Math.max(1, parseInt(st, 10) || 200);
-            // Reset parser state between runs so the second trace starts from
-            // a clean screen but the scrollback comparison stays honest.
-            runSelftest(base);
-            runSelftest(base * 10);
-        }
-
         // Route one inbound WebSocket payload. Control frames arrive as text;
         // PTY output as binary. Both can land before init() has finished, in
         // which case the payload is queued and replayed through here once the
@@ -753,34 +672,30 @@
                 free_result(box);
                 if (reps.length && ws && ws.readyState === 1) ws.send(reps);
             }
-            const t0 = performance.now();
-            if (params.get('benchskip') !== '1') {
-                const inPtr = alloc(inData.length);
-                new Uint8Array(mem.buffer, inPtr, inData.length).set(inData);
-             const summary = process_bytes(inPtr, inData.length);
-             dealloc(inPtr, inData.length);
-                scheduleRender();
-                // ?2026 synchronized output: wasm holds a frame's bytes
-                // until its end marker arrives so a render never lands
-                // mid-frame. If that end marker never comes (torn frame,
-                // dropped chunks), force-feed after 300 ms instead of
-                // freezing the screen.
-                try {
-                    if (sync_pending()) {
-                        if (syncFlushTimer === null) {
-                            syncFlushTimer = setTimeout(() => {
-                                syncFlushTimer = null;
-                                try { flush_sync(); console.log('krust sync stall flush'); } catch (_) {}
-                                scheduleRender();
-                            }, 300);
-                        }
-                    } else if (syncFlushTimer !== null) {
-                        clearTimeout(syncFlushTimer);
-                        syncFlushTimer = null;
+            const inPtr = alloc(inData.length);
+            new Uint8Array(mem.buffer, inPtr, inData.length).set(inData);
+            process_bytes(inPtr, inData.length);
+            dealloc(inPtr, inData.length);
+            scheduleRender();
+            // ?2026 synchronized output: wasm holds a frame's bytes
+            // until its end marker arrives so a render never lands
+            // mid-frame. If that end marker never comes (torn frame,
+            // dropped chunks), force-feed after 300 ms instead of
+            // freezing the screen.
+            try {
+                if (sync_pending()) {
+                    if (syncFlushTimer === null) {
+                        syncFlushTimer = setTimeout(() => {
+                            syncFlushTimer = null;
+                            try { flush_sync(); console.log('krust sync stall flush'); } catch (_) {}
+                            scheduleRender();
+                        }, 300);
                     }
-                } catch (_) {}
-            }
-            benchSample(performance.now() - t0);
+                } else if (syncFlushTimer !== null) {
+                    clearTimeout(syncFlushTimer);
+                    syncFlushTimer = null;
+                }
+            } catch (_) {}
             try { if (take_bell() === 1) flashBell(); } catch (_) {}
             // OSC 52: honour an application clipboard request only when the
             // user opted in via ?clipboard=1. Always drain it so a disabled
@@ -863,22 +778,7 @@
             ws.binaryType = 'arraybuffer';
             ws.onopen = () => {
                 reconnectAttempts = 0;
-                if (params.get('echo') === '1') {
-                    ws.send(new TextEncoder().encode('echo K_RUST_WIRED\r'));
-                }
                 try { sendResize(); } catch (_) {} // no-op during early TDZ (pre-init)
-                const p = params.get('paste');
-                if (p) {
-                    const unit = 'X'.repeat(1024) + '\n';
-                    sendPaste(unit.repeat(parseInt(p, 10)));
-                }
-                const b = params.get('bench');
-                if (b) {
-                    benchGoal = parseInt(b, 10);
-                    benchReset();
-                    fpsAt = performance.now();
-                    ws.send(new TextEncoder().encode('seq 1 ' + b + '\r'));
-                }
             };
             ws.onmessage = (ev) => handleIncoming(ev.data);
 

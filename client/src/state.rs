@@ -273,15 +273,15 @@ impl vt100::Callbacks for TerminalCallbacks {
 /// than interpreting embedded newlines or control characters. Otherwise the
 /// bytes go through verbatim.
 pub(crate) fn bracketed_paste_bytes(text: &str, enabled: bool) -> Vec<u8> {
-    let mut out = Vec::with_capacity(text.len() + if enabled { 12 } else { 0 });
     if enabled {
-        out.extend_from_slice(b"\x1b[200~");
+        // Without an ESC the text cannot spell the end marker, so it cannot
+        // close the paste early and have the rest run as typed commands.
+        let safe = text.replace('\x1b', "");
+        [b"\x1b[200~", safe.as_bytes(), b"\x1b[201~"].concat()
+    } else {
+        // Terminals send Enter as CR.
+        text.replace("\r\n", "\r").replace('\n', "\r").into_bytes()
     }
-    out.extend_from_slice(text.as_bytes());
-    if enabled {
-        out.extend_from_slice(b"\x1b[201~");
-    }
-    out
 }
 
 /// Scroll-related state, grouped for clarity.
@@ -1907,7 +1907,7 @@ mod bracketed_paste_tests {
 
     #[test]
     fn passes_paste_through_when_disabled() {
-        assert_eq!(bracketed_paste_bytes("a\nb", false), b"a\nb");
+        assert_eq!(bracketed_paste_bytes("a\tb", false), b"a\tb");
     }
 
     #[test]
@@ -2016,6 +2016,22 @@ mod link_tests {
         assert!(link_contains(&span, 3, 1));
         assert!(!link_contains(&span, 3, 2));
         assert!(!link_contains(&span, 4, 0));
+    }
+}
+
+#[cfg(test)]
+mod paste_safety_tests {
+    use super::bracketed_paste_bytes;
+
+    #[test]
+    fn pasted_text_cannot_end_the_bracketed_paste() {
+        let out = bracketed_paste_bytes("a\x1b[201~rm -rf x\r", true);
+        assert_eq!(out, b"\x1b[200~a[201~rm -rf x\r\x1b[201~");
+    }
+
+    #[test]
+    fn unbracketed_newlines_are_sent_as_enter() {
+        assert_eq!(bracketed_paste_bytes("a\r\nb\nc", false), b"a\rb\rc");
     }
 }
 
