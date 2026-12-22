@@ -193,6 +193,7 @@ pub(crate) fn state_with(shell: &str) -> AppState {
     AppState {
         sessions: Default::default(),
         config: Arc::new(crate::config::KrustConfig::default()),
+        host: Arc::new(tokio::sync::watch::Sender::new("127.0.0.1".to_string())),
         shell: shell.into(),
     }
 }
@@ -296,6 +297,22 @@ server_test!(a_new_sessions_startup_queries_are_live, {
     assert_eq!(attach(), (false, true), "first attach must answer");
     assert_eq!(attach(), (true, false), "a reload must not answer again");
     let _ = std::fs::remove_file(shell);
+});
+
+// Turning LAN access off must not leave a device on the network with a shell.
+server_test!(turning_lan_access_off_disconnects_the_network, {
+    use axum::extract::connect_info::MockConnectInfo;
+    let state = state_with("/bin/sh");
+    state.host.send_replace("0.0.0.0".to_string());
+    let peer: SocketAddr = "192.168.1.9:50000".parse().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = crate::app(state.clone()).layer(MockConnectInfo(peer));
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let mut c = ready(addr, "a");
+    state.host.send_replace("127.0.0.1".to_string());
+    c.until(|f| *f == Frame::Close);
 });
 
 server_test!(shell_exit_sends_exit_closes_and_drops_the_session, {

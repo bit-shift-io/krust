@@ -27,6 +27,7 @@ Krust is a Rust terminal emulator with a two-crate workspace:
 | `server/src/session.rs` | PTY session management (spawn, scrollback history, broadcast fan-out) |
 | `server/src/history.rs` | Retained output log, sequence-boundary splitting, resync planning |
 | `server/src/handlers.rs` | HTTP/WS handler layer; embeds the client HTML, runtime JS, and WASM |
+| `server/src/lan.rs` | LAN access switch: `/lan`, saves `host`, turns other machines away when off |
 | `server/src/info.rs` | Session name/list types for the session menu (title and folder from OSC, loopback `Host` check) |
 | `server/src/replay.rs` | Builds the mirrored-screen ANSI image used on resets (`replay_image`) |
 | `client/src/lib.rs` | WASM terminal: VT100 parser, Canvas 2D renderer, input mapping, selection, tests |
@@ -211,6 +212,11 @@ Krust is a Rust terminal emulator with a two-crate workspace:
   serves cross-origin requests from the Grit web UI (running on
   `localhost:5000`). Kept deliberately: hand-rolling this saves exactly one
   crate and risks preflight correctness.
+- **LAN switch:** `AppState.host`, not `config.host`, is the live address;
+  `serve` in `main.rs` rebinds when it changes and accepted connections carry
+  on. `/lan` answers only loopback peers naming a loopback `Host`, and changes
+  only for its own `Origin`. Keep it outside the CORS layer. Turning it off
+  also closes remote sockets.
 - **WebSocket `Origin`:** `allowed_origins` and loopback on the configured port
   are always accepted; a LAN bind also accepts an origin matching the request
   `Host`. `/` sends `frame-ancestors` for self and `allowed_origins`.

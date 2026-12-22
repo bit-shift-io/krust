@@ -870,6 +870,31 @@ test("the session menu holds its order while open", async () => {
   equal(await sent(), ["z"], "typing again");
 });
 
+test("the menu switches lan access without losing the terminal", async () => {
+  const id = await open();
+  const centre = (selector: string) =>
+    page((selector) => {
+      const r = document.querySelector(selector)!.getBoundingClientRect();
+      return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
+    }, selector);
+  const label = () => page(() => document.querySelector("#session-panel button")?.textContent ?? "");
+  const saved = async () => JSON.parse(await Deno.readTextFile(`${tmp}/config/bitshift/krust/config.json`)).host;
+  await click(await centre("#session-menu button"));
+  for (const [before, after, host] of [["off", "on", "0.0.0.0"], ["on", "off", "127.0.0.1"]]) {
+    await until(async () => await label() === `LAN access: ${before}`, before);
+    await click(await centre("#session-panel button"));
+    await until(async () => await label() === `LAN access: ${after}`, after);
+    equal(await saved(), host, "saved host");
+    // The listener was replaced; new connections and the old one both work.
+    await until(async () => (await fetch(`${BASE}/sessions`).then((r) => r.json())).some((s: any) => s.id === id), "listening");
+  }
+  await press("\uE00C"); // Escape
+  await forget();
+  await press("z");
+  equal(await sent(), ["z"], "typing");
+  equal(await calls("reset_terminal"), 1, "the terminal did not reconnect");
+});
+
 test("no session menu when embedded", async () => {
   const src = encodeURIComponent(`${BASE}/?s=framed`);
   await send("browsingContext.navigate", { context, url: `${PARENT}/?src=${src}`, wait: "complete" });

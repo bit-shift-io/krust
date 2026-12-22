@@ -133,8 +133,16 @@ type Sessions = Arc<RwLock<HashMap<String, Arc<Session>>>>;
 pub(crate) struct AppState {
     pub(crate) sessions: Sessions,
     pub(crate) config: Arc<crate::config::KrustConfig>,
+    /// The address being listened on; the LAN switch changes it while running.
+    pub(crate) host: Arc<tokio::sync::watch::Sender<String>>,
     /// Program each new session runs.
     pub(crate) shell: Arc<str>,
+}
+
+impl AppState {
+    pub(crate) fn is_lan(&self) -> bool {
+        crate::config::is_lan_host(&self.host.borrow())
+    }
 }
 
 pub(crate) fn default_shell() -> Arc<str> {

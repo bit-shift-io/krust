@@ -12,10 +12,13 @@ mod config;
 mod handlers;
 mod history;
 mod info;
+mod lan;
 mod replay;
 mod session;
 #[cfg(test)]
 mod ws_tests;
+
+use std::net::SocketAddr;
 
 use axum::{routing::get, Router};
 use tower_http::cors::CorsLayer;
@@ -29,19 +32,42 @@ async fn main() {
 
     let state = session::AppState {
         sessions: Arc::new(RwLock::new(HashMap::new())),
-        config: Arc::new(config.clone()),
+        host: Arc::new(tokio::sync::watch::Sender::new(config.host.clone())),
+        config: Arc::new(config),
         shell: session::default_shell(),
     };
 
-    let listener = match tokio::net::TcpListener::bind(&config.bind_addr()).await {
-        Ok(listener) => listener,
-        Err(e) => {
-            eprintln!("krust: cannot listen on {}: {e}", config.bind_addr());
-            std::process::exit(1);
+    serve(state).await;
+}
+
+/// Serve on the current host, moving the listener when the LAN switch changes
+/// it. Connections already accepted, and so the terminals, carry on.
+async fn serve(state: session::AppState) {
+    let mut hosts = state.host.subscribe();
+    let mut working: Option<String> = None;
+    loop {
+        let host = hosts.borrow_and_update().clone();
+        let addr = format!("{host}:{}", state.config.port);
+        let listener = match tokio::net::TcpListener::bind(&addr).await {
+            Ok(listener) => listener,
+            Err(e) => {
+                eprintln!("krust: cannot listen on {addr}: {e}");
+                // Go back to the address that worked, if there was one.
+                match working.take() {
+                    Some(previous) => state.host.send_replace(previous),
+                    None => std::process::exit(1),
+                };
+                continue;
+            }
+        };
+        println!("Web terminal listening on http://{addr}/");
+        working = Some(host);
+        let service = app(state.clone()).into_make_service_with_connect_info::<SocketAddr>();
+        tokio::select! {
+            served = axum::serve(listener, service) => return served.unwrap(),
+            _ = hosts.changed() => {}
         }
-    };
-    println!("Web terminal listening on http://{}/", config.bind_addr());
-    axum::serve(listener, app(state)).await.unwrap();
+    }
 }
 
 fn app(state: session::AppState) -> Router {
@@ -54,6 +80,11 @@ fn app(state: session::AppState) -> Router {
         .layer(CorsLayer::permissive())
         // Added after the CORS layer, so other websites cannot read it.
         .route("/sessions", get(handlers::list_sessions))
+        .route("/lan", get(lan::get).post(lan::set))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            lan::guard,
+        ))
         .with_state(state)
 }
 
@@ -242,6 +273,7 @@ mod tests {
                 host: host.to_string(),
                 ..config::KrustConfig::default()
             }),
+            host: std::sync::Arc::new(tokio::sync::watch::Sender::new(host.to_string())),
             shell: "/bin/sh".into(),
         }
     }

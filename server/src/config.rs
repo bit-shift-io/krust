@@ -18,6 +18,33 @@ pub(crate) struct KrustConfig {
     /// see `is_origin_allowed`. Defaults include localhost and Grit UI.
     #[serde(default = "default_allowed_origins")]
     pub(crate) allowed_origins: Vec<String>,
+
+    /// The file this was loaded from, where the LAN switch is saved.
+    #[serde(skip)]
+    pub(crate) path: Option<PathBuf>,
+}
+
+pub(crate) fn is_lan_host(host: &str) -> bool {
+    !matches!(host, "127.0.0.1" | "localhost" | "::1")
+}
+
+/// Set `host` in the config file, keeping everything else in it. A file that
+/// cannot be read as an object is left alone.
+pub(crate) fn save_host(path: &Path, host: &str) -> std::io::Result<()> {
+    // Writing through a symlink, not replacing it.
+    let path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut config: serde_json::Map<String, serde_json::Value> = match fs::read_to_string(&path) {
+        Ok(content) => serde_json::from_str(&content)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Default::default(),
+        Err(e) => return Err(e),
+    };
+    config.insert("host".to_string(), host.into());
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let temp = path.with_extension("json.tmp");
+    fs::write(&temp, serde_json::to_string_pretty(&config)? + "\n")?;
+    fs::rename(&temp, &path)
 }
 
 fn default_host() -> String {
@@ -42,6 +69,7 @@ impl Default for KrustConfig {
             host: default_host(),
             port: default_port(),
             allowed_origins: default_allowed_origins(),
+            path: None,
         }
     }
 }
@@ -57,10 +85,11 @@ impl KrustConfig {
         let Some(path) = Self::config_path() else {
             return Self::default();
         };
-        let (config, warning) = Self::load_from(&path);
+        let (mut config, warning) = Self::load_from(&path);
         if let Some(warning) = warning {
             eprintln!("krust: {warning}");
         }
+        config.path = Some(path);
         config
     }
 
@@ -99,23 +128,13 @@ impl KrustConfig {
         (Self::default(), Some(warning))
     }
 
-    /// Return the socket address string for binding.
-    pub(crate) fn bind_addr(&self) -> String {
-        format!("{}:{}", self.host, self.port)
-    }
-
-    /// True when the configured host is not loopback, i.e. LAN access is on.
-    pub(crate) fn is_lan(&self) -> bool {
-        !matches!(self.host.as_str(), "127.0.0.1" | "localhost" | "::1")
-    }
-
     /// Whether a WebSocket from a page at `origin`, asking for `host`, may
     /// open a shell.
     ///
     /// Always: the configured list, and this machine on the configured port.
-    /// On a LAN bind also the page krust itself served, i.e. an origin naming
+    /// With LAN access on (`lan`) also the page krust itself served, i.e. an origin naming
     /// the same host and port as the request.
-    pub(crate) fn is_origin_allowed(&self, origin: &str, host: Option<&str>) -> bool {
+    pub(crate) fn is_origin_allowed(&self, origin: &str, host: Option<&str>, lan: bool) -> bool {
         if self.allowed_origins.iter().any(|o| o == origin) {
             return true;
         }
@@ -127,7 +146,7 @@ impl KrustConfig {
             authority == format!("{name}:{}", self.port)
                 || (self.port == default_port && authority == *name)
         });
-        loopback || (self.is_lan() && host.is_some_and(|h| h.eq_ignore_ascii_case(authority)))
+        loopback || (lan && host.is_some_and(|h| h.eq_ignore_ascii_case(authority)))
     }
 
     /// The `Content-Security-Policy` for the terminal page: only krust itself
@@ -184,7 +203,7 @@ mod tests {
         env::remove_var("HOST");
         env::remove_var("PORT");
         let _ = fs::remove_file(path);
-        assert_eq!(config.bind_addr(), "127.0.0.2:4000");
+        assert_eq!((config.host.as_str(), config.port), ("127.0.0.2", 4000));
         assert_eq!(warning, None);
     }
 
@@ -219,10 +238,10 @@ mod tests {
             host: "127.0.0.1".to_string(),
             port: 8080,
             allowed_origins: vec!["https://example.com".to_string()],
+            path: None,
         };
-        assert_eq!(config.bind_addr(), "127.0.0.1:8080");
-        assert!(config.is_origin_allowed("https://example.com", None));
-        assert!(!config.is_origin_allowed("http://evil.com", Some("evil.com")));
+        assert!(config.is_origin_allowed("https://example.com", None, false));
+        assert!(!config.is_origin_allowed("http://evil.com", Some("evil.com"), false));
     }
 
     #[test]
@@ -235,32 +254,39 @@ mod tests {
                 "http://[::1]:3996",
                 "https://localhost:3996",
             ] {
-                assert!(c.is_origin_allowed(origin, None), "{origin}");
+                assert!(
+                    c.is_origin_allowed(origin, None, is_lan_host(host)),
+                    "{origin}"
+                );
             }
-            assert!(!c.is_origin_allowed("http://localhost:8080", None));
-            assert!(!c.is_origin_allowed("http://localhost.evil.com:3996", None));
+            assert!(!c.is_origin_allowed("http://localhost:8080", None, is_lan_host(host)));
+            assert!(!c.is_origin_allowed(
+                "http://localhost.evil.com:3996",
+                None,
+                is_lan_host(host)
+            ));
         }
-        assert!(config("127.0.0.1", 80).is_origin_allowed("http://localhost", None));
+        assert!(config("127.0.0.1", 80).is_origin_allowed("http://localhost", None, false));
     }
 
     #[test]
     fn a_lan_bind_needs_a_matching_host_or_a_listed_origin() {
         let c = config("0.0.0.0", 3996);
         let host = Some("192.168.1.9:3996");
-        assert!(c.is_origin_allowed("http://192.168.1.9:3996", host));
-        assert!(c.is_origin_allowed("http://Box.local", Some("box.local")));
-        assert!(c.is_origin_allowed("http://localhost:5000", host));
-        assert!(!c.is_origin_allowed("http://evil.example", host));
-        assert!(!c.is_origin_allowed("http://192.168.1.9:8080", host));
-        assert!(!c.is_origin_allowed("null", host));
-        assert!(!c.is_origin_allowed("http://192.168.1.9:3996", None));
+        assert!(c.is_origin_allowed("http://192.168.1.9:3996", host, true));
+        assert!(c.is_origin_allowed("http://Box.local", Some("box.local"), true));
+        assert!(c.is_origin_allowed("http://localhost:5000", host, true));
+        assert!(!c.is_origin_allowed("http://evil.example", host, true));
+        assert!(!c.is_origin_allowed("http://192.168.1.9:8080", host, true));
+        assert!(!c.is_origin_allowed("null", host, true));
+        assert!(!c.is_origin_allowed("http://192.168.1.9:3996", None, true));
     }
 
     #[test]
     fn loopback_bind_does_not_trust_the_host_header() {
         // A DNS-rebound page sends matching Origin and Host.
         let c = KrustConfig::default();
-        assert!(!c.is_origin_allowed("http://evil.example:3000", Some("evil.example:3000")));
+        assert!(!c.is_origin_allowed("http://evil.example:3000", Some("evil.example:3000"), false));
     }
 
     #[test]

@@ -25,8 +25,10 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio::sync::broadcast;
 
+use crate::config::is_lan_host;
 use crate::history::{Resync, StreamOffset};
 use crate::info::{is_loopback_host, SessionSummary};
+use crate::lan::{is_remote, Peer};
 use crate::replay::{alt_align_prelude, screen_image};
 use crate::session::{attach, lock, AppState, Session};
 
@@ -406,7 +408,7 @@ pub(crate) async fn list_sessions(State(state): State<AppState>, headers: Header
         .get(header::HOST)
         .and_then(|v| v.to_str().ok())
         .is_some_and(is_loopback_host);
-    if !state.config.is_lan() && !local {
+    if !state.is_lan() && !local {
         return StatusCode::FORBIDDEN.into_response();
     }
 
@@ -438,6 +440,7 @@ pub(crate) async fn ws_handler(
     ws: WebSocketUpgrade,
     Query(query): Query<WsQuery>,
     headers: HeaderMap,
+    peer: Peer,
     State(state): State<AppState>,
 ) -> impl IntoResponse {
     // Validate WebSocket Origin header to prevent CSWSH.
@@ -447,9 +450,11 @@ pub(crate) async fn ws_handler(
             .and_then(|v: &HeaderValue| v.to_str().ok())
     };
     if let Some(origin) = headers.get(header::ORIGIN) {
-        let allowed = origin
-            .to_str()
-            .is_ok_and(|o| state.config.is_origin_allowed(o, header(header::HOST)));
+        let allowed = origin.to_str().is_ok_and(|o| {
+            state
+                .config
+                .is_origin_allowed(o, header(header::HOST), state.is_lan())
+        });
         if !allowed {
             return StatusCode::FORBIDDEN.into_response();
         }
@@ -461,7 +466,8 @@ pub(crate) async fn ws_handler(
         .unwrap_or_else(|| "default".to_string());
     let start_dir = query.dir;
 
-    ws.on_upgrade(move |socket| handle_socket(socket, state, session_id, start_dir))
+    let remote = is_remote(&peer);
+    ws.on_upgrade(move |socket| handle_socket(socket, state, session_id, start_dir, remote))
         .into_response()
 }
 
@@ -470,7 +476,9 @@ async fn handle_socket(
     state: AppState,
     session_id: String,
     start_dir: Option<String>,
+    remote: bool,
 ) {
+    let mut hosts = state.host.subscribe();
     let session = match attach(&state, &session_id, start_dir.as_deref()).await {
         Ok(session) => session,
         Err(reason) => return refuse(socket, &reason).await,
@@ -512,7 +520,12 @@ async fn handle_socket(
                 client_message(&session, message);
             }
         } => false,
+        // LAN access switched off under a device on the network.
+        _ = hosts.wait_for(|h| !is_lan_host(h)), if remote => false,
     };
+    if !shell_exited && remote && !state.is_lan() {
+        let _ = ws_sender.send(Message::Close(None)).await;
+    }
     if shell_exited {
         drain(&mut ws_receiver).await;
     }
