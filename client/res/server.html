@@ -1127,7 +1127,8 @@
         // keep the browser's context menu out of the way. Without a protocol
         // the menu is harmless and stays.
         window.addEventListener('contextmenu', (e) => {
-            if (mouse_tracking() === 1) e.preventDefault();
+            // Also a long press that is selecting.
+            if (mouse_tracking() === 1 || finger?.mode === 'select') e.preventDefault();
         });
 
         window.addEventListener('auxclick', (e) => {
@@ -1146,34 +1147,61 @@
             });
         });
 
-        let touchSel = null;
-        let touchTimer = null;
+        // Touch: a swipe scrolls, a long press starts a selection.
+        const TOUCH_SLOP = 8;  // px a finger may wander and still be pressing
+        const LONG_PRESS_MS = 450;
+        let finger = null;     // { x, y, lastY, mode: 'press'|'swipe'|'select', anchor, timer }
+
+        function liftFinger() {
+            clearTimeout(finger?.timer);
+            finger = null;
+        }
+
         window.addEventListener('touchstart', (e) => {
-            if (e.touches.length !== 1) return;
-            const t = e.touches[0];
-            touchTimer = setTimeout(() => {
-                touchTimer = null;
+            liftFinger();
+            if (e.touches.length !== 1 || scrollbarEl.contains(e.target)) return;
+            const { clientX: x, clientY: y } = e.touches[0];
+            const pressed = { x, y, lastY: y, mode: 'press' };
+            pressed.timer = setTimeout(() => {
+                pressed.mode = 'select';
+                pressed.anchor = cellFromPoint(x, y);
                 dropSelection();
-                touchSel = cellFromPoint(t.clientX, t.clientY);
-                if (navigator.vibrate) navigator.vibrate(20);
-            }, 450);
+                navigator.vibrate?.(20);
+            }, LONG_PRESS_MS);
+            finger = pressed;
         }, { passive: true });
 
         window.addEventListener('touchmove', (e) => {
-            if (!touchSel || e.touches.length !== 1) return;
+            if (!finger || e.touches.length !== 1) return;
+            const { clientX: x, clientY: y } = e.touches[0];
+            if (finger.mode === 'press') {
+                if (Math.hypot(x - finger.x, y - finger.y) < TOUCH_SLOP) return;
+                clearTimeout(finger.timer);
+                finger.mode = 'swipe';
+            }
             e.preventDefault();
-            const t = e.touches[0];
-            const cur = cellFromPoint(t.clientX, t.clientY);
-            select(touchSel, cur);
+            const cell = cellFromPoint(x, y);
+            if (finger.mode === 'select') {
+                select(finger.anchor, cell);
+                return;
+            }
+            // The text follows the finger: down goes back in history.
+            const rows = Math.trunc((y - finger.lastY) / cellH);
+            if (rows === 0) return;
+            finger.lastY += rows * cellH;
+            if (mouse_tracking() !== 1 && scrollback_len() > 0) doScroll(rows);
+            else turnWheel(-rows / (mouse_tracking() === 1 ? WHEEL_LINES_PER_REPORT : 1), cell, e);
         }, { passive: false });
 
         window.addEventListener('touchend', (e) => {
-            if (touchTimer) { clearTimeout(touchTimer); touchTimer = null; }
-            if (!touchSel) return;
-            touchSel = null;
-            const text = callStringExport(selected_text);
-            copyToClipboard(text);
-        });
+            if (finger?.mode === 'select') {
+                // No emulated click, which would clear what was just selected.
+                e.preventDefault();
+                copyToClipboard(callStringExport(selected_text));
+            }
+            liftFinger();
+        }, { passive: false });
+        window.addEventListener('touchcancel', liftFinger);
 
         // Wheel deltas are not one-event-per-notch everywhere: clicky mice send a
         // single event per detent, but high-resolution wheels and trackpads send a
@@ -1199,21 +1227,17 @@
             return e.deltaY / WHEEL_PIXELS_PER_DETENT;                              // DOM_DELTA_PIXEL
         }
 
-        window.addEventListener('wheel', (e) => {
-            if (e.ctrlKey) return; // zoom (or a pinch) is the browser's
-            e.preventDefault();
-            wheelAccDetents += wheelDetents(e);
-            const limit = WHEEL_MAX_REPORTS;
-            if (wheelAccDetents > limit) wheelAccDetents = limit;
-            else if (wheelAccDetents < -limit) wheelAccDetents = -limit;
+        // Act on a turn of the wheel over `cell`; negative is up.
+        function turnWheel(detents, cell, e) {
+            wheelAccDetents += detents;
+            wheelAccDetents = Math.max(-WHEEL_MAX_REPORTS, Math.min(WHEEL_MAX_REPORTS, wheelAccDetents));
             const reports = Math.trunc(wheelAccDetents);
             if (reports === 0) return;
             wheelAccDetents -= reports;
             if (mouse_tracking() === 1) {
                 // The app asked for the pointer: one button-64/65 report per
-                // detent, at the cell under the pointer. The wasm side drops
-                // wheel reports under protocols that do not want them (X10).
-                const cell = cellFromPoint(e.clientX, e.clientY);
+                // detent. The wasm side drops wheel reports under protocols
+                // that do not want them (X10).
                 const dir = reports < 0 ? 0 : 1; // 0 = up, 1 = down
                 for (let i = 0; i < Math.abs(reports); i++) {
                     sendMouseEvent(MOUSE_WHEEL, dir, cell, e);
@@ -1233,6 +1257,12 @@
             if (ws && ws.readyState === 1) {
                 ws.send(new TextEncoder().encode(arrow.repeat(Math.abs(reports))));
             }
+        }
+
+        window.addEventListener('wheel', (e) => {
+            if (e.ctrlKey) return; // zoom (or a pinch) is the browser's
+            e.preventDefault();
+            turnWheel(wheelDetents(e), cellFromPoint(e.clientX, e.clientY), e);
         }, { passive: false });
 
         scrollbarEl.addEventListener('wheel', (e) => {
