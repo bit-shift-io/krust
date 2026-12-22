@@ -45,10 +45,9 @@
             window.KRUST_RUNTIME.imports
         );
         window.KRUST_RUNTIME.install(wasm.instance.exports.memory);
-        const { init, set_renderer_mode, rebuild_webgl, process_bytes, take_replies, handle_resize, repaint,
+        const { init, set_renderer_mode, rebuild_webgl, process_bytes, take_replies, take_title, handle_resize, render, repaint,
                 blink_tick, sync_pending, flush_sync,
                 webgl_context_lost, reset_terminal,
-                handle_click,
                 key_to_bytes, set_selection, selected_text, clear_selection,
                 cell_has_text,
                 scroll, scroll_to, scroll_to_bottom, scroll_to_top,
@@ -63,60 +62,30 @@
         // use because the buffer detaches when WASM memory grows.
         const mem = wasm.instance.exports.memory;
 
-        // Read a (ptr, len) pair from WASM memory and return a JS string
-        function readString(ptr, len) {
-            const bytes = new Uint8Array(mem.buffer, ptr, len);
-            const s = new TextDecoder().decode(bytes);
-            return s;
-        }
-
-        // Read a (ptr, len) pair from WASM memory and return a Uint8Array copy
-        function readBytesCopy(ptr, len) {
-            const bytes = new Uint8Array(mem.buffer, ptr, len);
-            return new Uint8Array(bytes); // copy
-        }
-
-        // Call an export that returns a boxed [u32; 2] containing (data_ptr, data_len)
-        // Returns {data: Uint8Array|string, freeFn: function} where freeFn frees the boxed pair
-        // For strings, data is a JS string and freeFn should free the string memory
-        // For bytes, data is a Uint8Array copy and freeFn should free the bytes memory
-        function exportBoxedPair(ptr) {
-            // ptr points to Box<[u32; 2]>
-            const view = new Uint8Array(mem.buffer, ptr, 8);
-            const dataPtr = view[0] | (view[1] << 8) | (view[2] << 16) | (view[3] << 24);
-            const dataLen = view[4] | (view[5] << 8) | (view[6] << 16) | (view[7] << 24);
-            return { dataPtr, dataLen, boxPtr: ptr };
-        }
-
-        // Call an export that returns a string (as boxed pair) and returns JS string
-        function callStringExport(fn, ...args) {
-            const boxPtr = fn(...args);
-            if (boxPtr === 0) return "";
-            const { dataPtr, dataLen, boxPtr: box } = exportBoxedPair(boxPtr);
-            const str = readString(dataPtr, dataLen);
-            // Free the string memory
-            free_string(dataPtr);
-            // Free the boxed pair
-            free_result(box);
-            return str;
-        }
-
-        // Call an export that returns bytes (as boxed pair) and returns Uint8Array copy
-        function callBytesExport(fn, ...args) {
-            const boxPtr = fn(...args);
-            if (boxPtr === 0) return new Uint8Array(0);
-            const { dataPtr, dataLen, boxPtr: box } = exportBoxedPair(boxPtr);
-            const bytes = readBytesCopy(dataPtr, dataLen);
-            // Free the bytes memory
-            free_memory(dataPtr, dataLen);
-            // Free the boxed pair
+        // Exports return a boxed [data_ptr, data_len] pair (0 for none). Copy the
+        // data out, then free both it and the pair.
+        function takeResult(box, freeData) {
+            if (box === 0) return new Uint8Array(0);
+            const [ptr, len] = new Uint32Array(mem.buffer, box, 2);
+            const bytes = new Uint8Array(mem.buffer, ptr, len).slice();
+            freeData(ptr, len);
             free_result(box);
             return bytes;
         }
+        const callBytesExport = (fn, ...args) => takeResult(fn(...args), free_memory);
+        const callStringExport = (fn, ...args) =>
+            new TextDecoder().decode(takeResult(fn(...args), free_string));
 
-        // Call an export that returns void
-        function callVoidExport(fn, ...args) {
-            fn(...args);
+        // Call `fn` with a string copied into wasm memory as (ptr, len).
+        function withString(text, fn) {
+            const data = new TextEncoder().encode(text);
+            const ptr = alloc(data.length);
+            new Uint8Array(mem.buffer, ptr, data.length).set(data);
+            try {
+                return fn(ptr, data.length);
+            } finally {
+                dealloc(ptr, data.length);
+            }
         }
 
         // Render loop for frame coalescing
@@ -158,7 +127,7 @@
             try {
                 if (webgl_context_lost() === 1) rebuild_webgl();
             } catch (e) { reportRenderError(e); }
-            try { repaint(); } catch (e) { reportRenderError(e); }
+            try { render(); } catch (e) { reportRenderError(e); }
         }
 
         const params = new URLSearchParams(location.search);
@@ -190,37 +159,6 @@
 
         let ws = null;
 
-        // Open WebSocket early — parallel with WASM compilation.
-        // sendResize() is gated on wasmReady + ws.readyState, so it fires
-        // automatically once both are up.
-        connectPrimary(buildWsUrl('/ws'));
-
-        function extractTitle(bytes) {
-            let out = null;
-            let i = 0;
-            while (i < bytes.length) {
-                if (bytes[i] === 0x1b && i + 1 < bytes.length && bytes[i + 1] === 0x5d) {
-                    let k = i + 2;
-                    while (k < bytes.length && bytes[k] !== 0x07 && !(bytes[k - 1] === 0x1b && bytes[k] === 0x5c)) {
-                        k++;
-                    }
-                    const seq = bytes.subarray(i + 2, k);
-                    const str = new TextDecoder().decode(seq);
-                    const sep = str.indexOf(';');
-                    if (sep !== -1) {
-                        const param = str.slice(0, sep);
-                        if (param === '0' || param === '2') {
-                            out = str.slice(sep + 1);
-                        }
-                    }
-                    i = k + (k < bytes.length ? 1 : 0);
-                } else {
-                    i++;
-                }
-            }
-            return out;
-        }
-
         const status = document.getElementById('status');
         const canvas = document.getElementById('terminal-canvas');
 
@@ -241,8 +179,6 @@
         });
 
         let lastTitle = 'krust | terminal';
-        let lastCwd = '';
-        let lastRenderTime = 0;
 
         // Full repaint of everything when the tab comes back. `repaint` is
         // mark_all_dirty + render, i.e. a complete redraw from the parser
@@ -296,7 +232,6 @@
             document.title = lastTitle;
             sendFocusReport(true);
             fit();
-            lastRenderTime = performance.now();
             repaintOnReturn();
         });
         document.addEventListener('visibilitychange', () => {
@@ -366,11 +301,12 @@
         });
 
         let statusTimeout = null;
-        function showStatus(message) {
+        function showStatus(message, stay = false) {
             status.textContent = message;
             status.style.display = 'block';
             status.style.opacity = '1';
             if (statusTimeout) clearTimeout(statusTimeout);
+            if (stay) return;
             statusTimeout = setTimeout(() => {
                 status.style.opacity = '0';
             }, 4000);
@@ -416,8 +352,11 @@
         let gridRows = 24;
         let gridX = 0;
         let gridY = 0;
-        let wasmReady = false;
-        let wsQueue = [];
+        // Between `Reset` and `Live` the server replays old output: whatever it
+        // asks for was answered, copied or rung the first time round.
+        let replaying = false;
+        // The shell has exited; Enter starts another.
+        let exited = false;
         let selAnchor = null;
         let selDragging = false;
         let selMoved = false;
@@ -427,7 +366,6 @@
         // order than the handlers, and its Reset branch touches these.
         let mousePhase = 'idle'; // 'capture' | 'select' | 'idle'
         let lastMotion = null;   // motion debounce: one report per cell/button/mods
-        let curScroll = 0;
         let scrollbarVisible = false;
         let bytesIn = 0;
         // Throttle for the parent-activity ping (see pingParentActivity):
@@ -475,7 +413,7 @@
         }
 
         function sendResize() {
-            if (!wasmReady || !ws || ws.readyState !== 1) return;
+            if (!ws || ws.readyState !== 1) return;
             const msg = { type: 'Resize', cols: gridCols, rows: gridRows, pixel_width: window.innerWidth, pixel_height: window.innerHeight };
             ws.send(JSON.stringify(msg));
         }
@@ -506,7 +444,7 @@
 
         function updateScrollbar() {
             const max = scrollback_len();
-            const cur = curScroll;
+            const cur = scroll_offset();
             const total = max + gridRows;
             const viewport = gridRows;
             const thumbH = Math.max(24, viewport / total * 100);
@@ -542,27 +480,25 @@
         }
 
         function doScroll(delta) {
-            curScroll = scroll(delta);
+            scroll(delta);
             updateScrollbar();
             showScrollbarTemporarily();
         }
 
         function doScrollTo(offset) {
-            curScroll = scroll_to(offset);
+            scroll_to(offset);
             updateScrollbar();
             showScrollbarTemporarily();
         }
 
         function doScrollTop() {
             scroll_to_top();
-            curScroll = scroll_offset();
             updateScrollbar();
             showScrollbarTemporarily();
         }
 
         function doScrollBottom() {
             scroll_to_bottom();
-            curScroll = 0;
             updateScrollbar();
         }
 
@@ -575,176 +511,113 @@
         const rParam = params.get('r');
         set_renderer_mode(rParam === 'gl' ? 1 : rParam === '2d' ? 2 : 0);
 
-        const canvasIdBytes = new TextEncoder().encode('terminal-canvas');
-        const canvasIdPtr = alloc(canvasIdBytes.length);
-        const wasmBuf = new Uint8Array(mem.buffer, canvasIdPtr, canvasIdBytes.length);
-        wasmBuf.set(canvasIdBytes);
-        const boxPtr = init(canvasIdPtr, canvasIdBytes.length, 0, 0);
-        dealloc(canvasIdPtr, canvasIdBytes.length);
-        let rendererName = null;
-        if (boxPtr === 0) {
-            gridCols = 80;
-            gridRows = 24;
-            cellW = 8;
-            cellH = 18;
-        } else {
-            const { dataPtr, dataLen, boxPtr: box } = exportBoxedPair(boxPtr);
-            const str = readString(dataPtr, dataLen);
-            free_string(dataPtr);
-            free_result(box);
-            const cfg = JSON.parse(str);
-            gridCols = cfg.cols || 80;
-            gridRows = cfg.rows || 24;
-            cellW = Math.max(1, cfg.cell_width || 8);
-            cellH = Math.max(1, cfg.cell_height || 18);
-            rendererName = cfg.renderer || null;
-        }
+        const config = withString('terminal-canvas', (ptr, len) => callStringExport(init, ptr, len, 0, 0));
+        const rendererName = config ? JSON.parse(config).renderer : null;
 
         fit();
         updateScrollbar();
         window.addEventListener('resize', () => { fit(); sendResize(); updateScrollbar(); });
         showStatus('krust terminal' + (rendererName ? ' (' + (rendererName === 'gl' ? 'GL' : '2D') + ')' : ''));
-        wasmReady = true;
-        sendResize(); // fire if ws is already connected
-        // Frames that arrived before init() completed (the WebSocket opens
-        // before the wasm module is ready, so the first history-replay burst
-        // can race init) were queued instead of being fed to process_bytes.
-        // Flush them now that the terminal state exists.
-        for (let i = 0; i < wsQueue.length; i++) handleIncoming(wsQueue[i]);
-        wsQueue = [];
 
-        const proto = location.protocol === 'https:' ? 'wss' : 'ws';
         // Route one inbound WebSocket payload. Control frames arrive as text;
-        // PTY output as binary. Both can land before init() has finished, in
-        // which case the payload is queued and replayed through here once the
-        // terminal state exists. Declared at this scope (not inside
-        // connectPrimary) because the post-init queue flush needs it too.
+        // PTY output as binary.
         function handleIncoming(data) {
-            if (typeof data === 'string') {
-                let msg = null;
-                try { msg = JSON.parse(data); } catch (_) {}
-                if (!msg || msg.type !== 'Reset') return;
-                // The server's retained window has moved past this client's
-                // position, so no contiguous tail exists to bring the grid up
-                // to date. Drop the parser state; the retained log that
-                // follows starts on an ESC boundary and rebuilds the screen.
-                // A reset also wipes the app's private modes, so any pointer
-                // capture ends here rather than waiting for a mouseup that
-                // may never come (the parser was rebuilt underneath us).
+            if (typeof data !== 'string') {
+                handleWsData(data);
+                return;
+            }
+            let type = null;
+            try { type = JSON.parse(data).type; } catch (_) {}
+            if (type === 'Reset') {
+                // A replay follows, to be parsed from a blank terminal. The
+                // app's modes go too, so any pointer capture ends here.
+                replaying = true;
                 mousePhase = 'idle';
                 lastMotion = null;
-                if (wasmReady) {
-                    try { reset_terminal(); } catch (_) {}
-                    scheduleRender();
-                } else {
-                    wsQueue.push(data);
-                }
-                return;
+                reset_terminal();
+                scheduleRender();
+            } else if (type === 'Live') {
+                // A frame left open by the replay would hold the screen back.
+                if (sync_pending()) flush_sync();
+                drainOutput();
+                replaying = false;
+                scheduleRender();
+            } else if (type === 'Exit') {
+                exited = true;
+                showStatus('shell exited - press Enter for a new one', true);
             }
-            if (!wasmReady) {
-                wsQueue.push(data);
-                return;
-            }
-            handleWsData(data);
         }
 
-        // Answer the device queries the parser has just come across.
-        function sendReplies() {
-            const boxPtr = take_replies();
-            if (boxPtr === 0) return;
-            const { dataPtr, dataLen, box } = exportBoxedPair(boxPtr);
-            const reps = readBytesCopy(dataPtr, dataLen);
-            free_memory(dataPtr, dataLen);
-            free_result(box);
-            if (reps.length && ws && ws.readyState === 1) ws.send(reps);
+        // What parsing produced besides the screen: query replies, a bell, an
+        // OSC 52 copy. All of it is dropped while replaying.
+        function drainOutput() {
+            const replies = callBytesExport(take_replies);
+            const bell = take_bell() === 1;
+            const b64 = callStringExport(take_clipboard);
+            if (replaying) return;
+            if (replies.length && ws && ws.readyState === 1) ws.send(replies);
+            if (bell) flashBell();
+            if (!b64) return;
+            // A TUI shows its own "copied" message, so a dropped copy has to be
+            // said out loud or the user pastes something else.
+            if (!clipboardOptIn) {
+                showStatus('app requested clipboard copy - reopen with ?clipboard=1');
+                return;
+            }
+            try {
+                const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+                copyToClipboard(new TextDecoder().decode(bytes));
+            } catch (_) {
+                // Not base64: nothing to copy.
+            }
+        }
+
+        // The tab title: the app's `OSC 0`/`2`, else the folder from `OSC 7`.
+        function updateTitle() {
+            let name = callStringExport(take_title);
+            const cwd = callStringExport(take_cwd);
+            if (!name && cwd) {
+                name = cwd;
+                try {
+                    const path = new URL(cwd).pathname.replace(/\/+$/, '');
+                    name = path.slice(path.lastIndexOf('/') + 1) || '/';
+                } catch (_) {}
+            }
+            if (!name) return;
+            lastTitle = name + ' | terminal';
+            document.title = lastTitle;
         }
 
         function handleWsData(ev) {
             bytesIn += ev.byteLength;
-            const inData = new Uint8Array(ev);
-            const byteLen = inData.length;
-            const bytePtr = alloc(byteLen);
-            const wasmBuf = new Uint8Array(mem.buffer, bytePtr, byteLen);
-            wasmBuf.set(inData);
-            process_bytes(bytePtr, byteLen);
-            dealloc(bytePtr, byteLen);
-            sendReplies();
+            const data = new Uint8Array(ev);
+            const ptr = alloc(data.length);
+            new Uint8Array(mem.buffer, ptr, data.length).set(data);
+            process_bytes(ptr, data.length);
+            dealloc(ptr, data.length);
+            drainOutput();
+            updateTitle();
             scheduleRender();
-            // ?2026 synchronized output: wasm holds a frame's bytes
-            // until its end marker arrives so a render never lands
-            // mid-frame. If that end marker never comes (torn frame,
-            // dropped chunks), force-feed after 300 ms instead of
-            // freezing the screen.
-            try {
-                if (sync_pending()) {
-                    if (syncFlushTimer === null) {
-                        syncFlushTimer = setTimeout(() => {
-                            syncFlushTimer = null;
-                            try { flush_sync(); sendReplies(); console.log('krust sync stall flush'); } catch (_) {}
-                            scheduleRender();
-                        }, 300);
-                    }
-                } else if (syncFlushTimer !== null) {
-                    clearTimeout(syncFlushTimer);
-                    syncFlushTimer = null;
+            // ?2026 synchronized output: wasm holds a frame's bytes until its
+            // end marker arrives so a render never lands mid-frame. If that
+            // marker never comes, force-feed after 300 ms instead of freezing.
+            if (sync_pending()) {
+                if (syncFlushTimer === null) {
+                    syncFlushTimer = setTimeout(() => {
+                        syncFlushTimer = null;
+                        flush_sync();
+                        drainOutput();
+                        updateTitle();
+                        console.log('krust sync stall flush');
+                        scheduleRender();
+                    }, 300);
                 }
-            } catch (_) {}
-            try { if (take_bell() === 1) flashBell(); } catch (_) {}
-            // OSC 52: honour an application clipboard request only when the
-            // user opted in via ?clipboard=1. Always drain it so a disabled
-            // clipboard never accumulates payloads.
-            //
-            // The opt-in is what makes this silent-failure class possible: a
-            // TUI (opencode's yank, vim's "+y under OSC 52, ...) emits the
-            // sequence, shows its own "copied" toast, and has no way to know
-            // the terminal threw the payload away. So the drop has to say so —
-            // otherwise the user is told by the app that a copy worked, pastes
-            // somewhere, and gets whatever was already in the clipboard.
-            try {
-                const b64 = callStringExport(take_clipboard);
-                if (b64) {
-                    if (clipboardOptIn) {
-                        const bin = atob(b64);
-                        const bytes = Uint8Array.from(bin, (c) => c.charCodeAt(0));
-                        copyToClipboard(new TextDecoder().decode(bytes));
-                    } else {
-                        // Only the payload the app asked us to place is
-                        // dropped, never the app's own notion of a copy.
-                        showStatus('app requested clipboard copy - reopen with ?clipboard=1');
-                    }
-                }
-            } catch (_) {
-                // A malformed base64 body, or take_clipboard itself throwing
-                // while the state is borrowed elsewhere. Either way there is
-                // nothing actionable to report on this hot path.
+            } else if (syncFlushTimer !== null) {
+                clearTimeout(syncFlushTimer);
+                syncFlushTimer = null;
             }
-            // OSC 7 shell integration: remember the cwd so the tab title can
-            // fall back to it when the app sets no OSC 2 title. OSC 133 prompt
-            // marks are drained here for future jump-to-prompt support.
-            try {
-                const cwd = callStringExport(take_cwd);
-                if (cwd) {
-                    lastCwd = cwd;
-                    const title = extractTitle(inData);
-                    if (!title) {
-                        let name = cwd;
-                        try {
-                            const path = new URL(cwd).pathname.replace(/\/+$/, '');
-                            name = path.slice(path.lastIndexOf('/') + 1) || '/';
-                        } catch (_) {}
-                        lastTitle = name + ' | terminal';
-                        document.title = lastTitle;
-                    }
-                }
-            } catch (_) {}
-            try { take_prompt_mark(); } catch (_) {}
-            curScroll = scroll_offset();
+            take_prompt_mark();
             updateScrollbar();
-            const title = extractTitle(inData);
-            if (title) {
-                lastTitle = title + ' | terminal';
-                document.title = lastTitle;
-            }
             pingParentActivity();
         }
 
@@ -766,47 +639,66 @@
             } catch (_) {}
         }
 
-        function connectPrimary(url) {
-            ws = new WebSocket(url);
-            ws.binaryType = 'arraybuffer';
-            ws.onopen = () => {
+        function connect() {
+            const socket = new WebSocket(buildWsUrl('/ws'));
+            ws = socket;
+            socket.binaryType = 'arraybuffer';
+            socket.onopen = () => {
                 reconnectAttempts = 0;
-                try { sendResize(); } catch (_) {} // no-op during early TDZ (pre-init)
+                // At once: the server lays its replay out at this size.
+                sendResize();
             };
-            ws.onmessage = (ev) => handleIncoming(ev.data);
-
-            ws.onerror = () => { showStatus('ws error'); };
-            ws.onclose = () => {
-                showStatus('ws closed');
+            socket.onmessage = (ev) => handleIncoming(ev.data);
+            socket.onclose = () => {
+                // An exited shell's session is gone; reconnecting would start a
+                // new one behind the user's back.
+                if (exited) return;
                 const delay = Math.min(1000 * Math.pow(2, reconnectAttempts++), 8000);
                 showStatus('reconnecting in ' + delay + 'ms');
-                setTimeout(() => connectPrimary(url), delay);
+                setTimeout(connect, delay);
             };
         }
+
+        // What the user typed or pasted.
+        function sendInput(data) {
+            const bytes = typeof data === 'string' ? new TextEncoder().encode(data) : data;
+            if (bytes.length === 0) return;
+            if (exited) {
+                if (bytes.length === 1 && bytes[0] === 13) {
+                    exited = false;
+                    showStatus('starting a new shell');
+                    connect();
+                }
+                return;
+            }
+            if (ws && ws.readyState === 1) ws.send(bytes);
+        }
+
+        connect();
 
         window.addEventListener('keydown', (e) => {
             const modifier = isMac ? e.metaKey : e.ctrlKey;
 
             if (e.key === 'PageUp' && !modifier && !e.altKey) {
                 e.preventDefault();
-                if (ws && ws.readyState === 1) ws.send(new TextEncoder().encode('\x1b[5~'));
+                sendInput('\x1b[5~');
                 return;
             }
             if (e.key === 'PageDown' && !modifier && !e.altKey) {
                 e.preventDefault();
-                if (ws && ws.readyState === 1) ws.send(new TextEncoder().encode('\x1b[6~'));
+                sendInput('\x1b[6~');
                 return;
             }
 
             if (e.key === 'Enter' && e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey) {
                 e.preventDefault();
-                if (ws && ws.readyState === 1) ws.send(new TextEncoder().encode('\x1b\r'));
+                sendInput('\x1b\r');
                 return;
             }
 
             if (e.key === 'Enter' && modifier && !e.shiftKey && !e.altKey) {
                 e.preventDefault();
-                if (ws && ws.readyState === 1) ws.send(new TextEncoder().encode('\x1b[13;5u'));
+                sendInput('\x1b[13;5u');
                 return;
             }
 
@@ -826,7 +718,7 @@
 
             if (isShiftInsert || isCtrlShiftV || isMacCmdV) {
                 e.preventDefault();
-                if (ws && ws.readyState === 1) {
+                {
                     navigator.clipboard.readText().then(text => {
                         if (text) {
                             sendPaste(text);
@@ -849,22 +741,11 @@
                 return;
             }
 
-            // Map key to PTY bytes
-            const keyBytes = new TextEncoder().encode(e.key);
-            const keyPtr = alloc(keyBytes.length);
-            const wasmKeyBuf = new Uint8Array(mem.buffer, keyPtr, keyBytes.length);
-            wasmKeyBuf.set(keyBytes);
-            const bytesPtr = key_to_bytes(keyPtr, keyBytes.length, e.ctrlKey, e.altKey, e.shiftKey, e.metaKey);
-            dealloc(keyPtr, keyBytes.length);
-            if (bytesPtr !== 0) {
-                const { dataPtr, dataLen, boxPtr } = exportBoxedPair(bytesPtr);
-                const bytes = readBytesCopy(dataPtr, dataLen);
-                free_memory(dataPtr, dataLen);
-                free_result(boxPtr);
-                if (bytes.length > 0) {
-                    e.preventDefault();
-                    if (ws && ws.readyState === 1) ws.send(bytes);
-                }
+            const bytes = withString(e.key, (ptr, len) =>
+                callBytesExport(key_to_bytes, ptr, len, e.ctrlKey, e.altKey, e.shiftKey, e.metaKey));
+            if (bytes.length > 0) {
+                e.preventDefault();
+                sendInput(bytes);
             }
         });
 
@@ -874,18 +755,8 @@
         // (ESC[200~/ESC[201~) is applied by the wasm module when the app enabled
         // bracketed paste, so embedded newlines are inserted literally.
         function sendPaste(text) {
-            const data = new TextEncoder().encode(text);
-            if (data.length === 0) return;
-            const textPtr = alloc(data.length);
-            new Uint8Array(mem.buffer, textPtr, data.length).set(data);
-            const bytesPtr = paste_bytes(textPtr, data.length);
-            dealloc(textPtr, data.length);
-            if (bytesPtr === 0) return;
-            const { dataPtr, dataLen, boxPtr } = exportBoxedPair(bytesPtr);
-            const bytes = readBytesCopy(dataPtr, dataLen);
-            free_memory(dataPtr, dataLen);
-            free_result(boxPtr);
-            if (bytes.length > 0 && ws && ws.readyState === 1) ws.send(bytes);
+            if (!text) return;
+            sendInput(withString(text, (ptr, len) => callBytesExport(paste_bytes, ptr, len)));
         }
 
         window.addEventListener('paste', (e) => {
@@ -1200,8 +1071,6 @@
             mousePhase = 'idle';
             if (!selMoved) {
                 clear_selection();
-                repaint();
-                handle_click(e.clientX, e.clientY);
                 selAnchor = null;
                 return;
             }
@@ -1293,7 +1162,6 @@
             const reports = Math.trunc(wheelAccDetents);
             if (reports === 0) return;
             wheelAccDetents -= reports;
-            if (!wasmReady) return;
             if (mouse_tracking() === 1) {
                 // The app asked for the pointer: one button-64/65 report per
                 // detent, at the cell under the pointer. The wasm side drops
