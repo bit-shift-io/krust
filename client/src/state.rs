@@ -4,7 +4,7 @@
 use std::cell::RefCell;
 
 use crate::canvas;
-use crate::color::{default_bg, default_fg};
+use crate::color::{default_bg, default_fg, palette_version};
 use crate::core::{Core, DEFAULT_COLS, DEFAULT_ROWS};
 use crate::ffi::{self, JsHandle};
 use crate::frame::Frame;
@@ -21,6 +21,14 @@ enum Surface {
     Canvas(JsHandle),
 }
 
+/// What a draw depends on besides the cells.
+#[derive(Clone, Copy, PartialEq)]
+struct Look {
+    layout: Layout,
+    size: (u32, u32),
+    palette: u64,
+}
+
 pub(crate) struct TerminalState {
     pub(crate) core: Core,
     pub(crate) layout: Layout,
@@ -31,6 +39,8 @@ pub(crate) struct TerminalState {
     measured: (f64, f64),
     /// The GL context was lost, so the renderer's objects are gone.
     gl_stale: bool,
+    /// What the canvas holds, so that only changes are drawn.
+    shown: Option<(Look, Frame)>,
 }
 
 impl TerminalState {
@@ -105,6 +115,7 @@ impl TerminalState {
             canvas_id: canvas_id.to_string(),
             measured,
             gl_stale: false,
+            shown: None,
         })
     }
 
@@ -120,7 +131,7 @@ impl TerminalState {
         &self.canvas_id
     }
 
-    /// Draw the current view.
+    /// Draw what changed in the current view since the last draw.
     pub(crate) fn render(&mut self) -> Result<(), String> {
         if let Surface::Gl(w) = &self.surface {
             if w.is_lost() {
@@ -137,11 +148,27 @@ impl TerminalState {
             ffi::canvas_width(self.canvas),
             ffi::canvas_height(self.canvas),
         );
-        match &mut self.surface {
+        let look = Look {
+            layout: self.layout,
+            size,
+            palette: palette_version(),
+        };
+        let shown = self.shown.take().filter(|s| s.0 == look).map(|s| s.1);
+        let complete = match &mut self.surface {
+            _ if shown.as_ref() == Some(&frame) => true,
             Surface::Gl(w) => w.draw(&frame, &self.layout, size, fg, bg),
-            Surface::Canvas(ctx) => canvas::paint(*ctx, &frame, &self.layout, size, fg, bg),
-        }
+            Surface::Canvas(ctx) => {
+                canvas::paint(*ctx, &frame, shown.as_ref(), &self.layout, size, fg, bg);
+                true
+            }
+        };
+        self.shown = complete.then_some((look, frame));
         Ok(())
+    }
+
+    /// Forget what the canvas holds, so the next draw is a full one.
+    pub(crate) fn invalidate(&mut self) {
+        self.shown = None;
     }
 
     /// Fit the grid to a `width` x `height` CSS pixel canvas at the current
@@ -152,8 +179,16 @@ impl TerminalState {
         // pixel or the grid's margins end up lopsided.
         let w = (f64::from(width) * dpr).round();
         let h = (f64::from(height) * dpr).round();
-        ffi::canvas_set_width(self.canvas, w as u32);
-        ffi::canvas_set_height(self.canvas, h as u32);
+        // Setting the size clears the canvas, even to what it already is.
+        if (
+            ffi::canvas_width(self.canvas),
+            ffi::canvas_height(self.canvas),
+        ) != (w as u32, h as u32)
+        {
+            ffi::canvas_set_width(self.canvas, w as u32);
+            ffi::canvas_set_height(self.canvas, h as u32);
+            self.invalidate();
+        }
         self.layout = Layout::fit(self.measured, dpr, w as i64, h as i64);
         self.core.resize(self.layout.rows, self.layout.cols);
         if let Surface::Gl(gl) = &mut self.surface {
@@ -180,6 +215,7 @@ impl TerminalState {
         let fresh = WebGL2Renderer::new(&self.canvas_id, &self.layout)?;
         std::mem::replace(old, Box::new(fresh)).destroy();
         self.gl_stale = false;
+        self.invalidate();
         Ok(())
     }
 }

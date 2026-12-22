@@ -175,6 +175,8 @@ struct GlyphAtlas {
     height: u32,
     glyph_w: u32,
     glyph_h: u32,
+    /// The pixel ratio the glyphs were drawn at, which sets their font size.
+    dpr: f64,
     static_color: Vec<bool>,
     narrow: SlotPool,
     wide: SlotPool,
@@ -193,6 +195,7 @@ impl GlyphAtlas {
             height: (static_rows + NARROW_ROWS + WIDE_ROWS) * (glyph_h + PADDING),
             glyph_w,
             glyph_h,
+            dpr: 0.0,
             static_color: vec![false; static_total() as usize],
             narrow: SlotPool::new(NARROW_ROWS * COLS),
             wide: SlotPool::new(WIDE_ROWS * COLS / 2),
@@ -203,6 +206,7 @@ impl GlyphAtlas {
 
     fn new(gl: JsHandle, glyph_w: u32, glyph_h: u32, dpr: f64) -> Result<Self, String> {
         let mut atlas = Self::blank(glyph_w, glyph_h);
+        atlas.dpr = dpr;
         let mut data = vec![0u8; (atlas.width * atlas.height * 4) as usize];
         atlas.bake_static(&mut data, dpr);
         // The last padding texel is an opaque sample for flat fills.
@@ -335,10 +339,11 @@ impl GlyphAtlas {
     /// Rasterize the reserved glyphs and upload them. False when some could
     /// not be are dropped, and tried again on the next draw.
     #[cfg(target_arch = "wasm32")]
-    fn flush(&mut self, gl: JsHandle, dpr: f64) {
+    fn flush(&mut self, gl: JsHandle, dpr: f64) -> bool {
         let pending = std::mem::take(&mut self.pending);
+        let mut complete = true;
         if pending.is_empty() {
-            return;
+            return complete;
         }
         ffi::gl_bind_texture(gl, TEXTURE_2D, self.texture);
         for wide in [false, true] {
@@ -349,6 +354,7 @@ impl GlyphAtlas {
                     chunk.iter().map(|p| (p.text.as_str(), p.font)).collect();
                 let Some(bitmaps) = rasterize(&glyphs, w, self.glyph_h, dpr) else {
                     self.release(chunk);
+                    complete = false;
                     continue;
                 };
                 for (p, bitmap) in chunk.iter().zip(bitmaps) {
@@ -374,12 +380,14 @@ impl GlyphAtlas {
                 }
             }
         }
+        complete
     }
 
     /// Host builds have no DOM to rasterize with.
     #[cfg(not(target_arch = "wasm32"))]
-    fn flush(&mut self, _gl: JsHandle, _dpr: f64) {
+    fn flush(&mut self, _gl: JsHandle, _dpr: f64) -> bool {
         self.pending.clear();
+        true
     }
 
     /// Fill `data` with the static glyphs.
@@ -829,8 +837,12 @@ impl WebGL2Renderer {
         ffi::release(self.canvas);
     }
 
-    /// Bake a new atlas for the cell size and pixel ratio of `layout`.
+    /// Bake a new atlas if the cell size or pixel ratio of `layout` differs.
     pub(crate) fn set_layout(&mut self, layout: &Layout) -> Result<(), String> {
+        let a = &self.atlas;
+        if (a.glyph_w, a.glyph_h, a.dpr) == (layout.cell_w, layout.cell_h, layout.dpr) {
+            return Ok(());
+        }
         let atlas = GlyphAtlas::new(self.gl, layout.cell_w, layout.cell_h, layout.dpr)?;
         ffi::gl_delete_texture(self.gl, self.atlas.texture);
         ffi::release(self.atlas.texture);
@@ -842,7 +854,8 @@ impl WebGL2Renderer {
         ffi::gl_is_context_lost(self.gl)
     }
 
-    /// Draw the frame on a canvas of `size` device pixels.
+    /// Draw the frame on a canvas of `size` device pixels. False when some
+    /// glyph is missing and another draw should try again.
     pub(crate) fn draw(
         &mut self,
         frame: &Frame,
@@ -850,12 +863,12 @@ impl WebGL2Renderer {
         size: (u32, u32),
         default_fg: u32,
         default_bg: u32,
-    ) {
+    ) -> bool {
         self.atlas.frame += 1;
         for row in &frame.rows {
             self.atlas.need_row(row);
         }
-        self.atlas.flush(self.gl, layout.dpr);
+        let complete = self.atlas.flush(self.gl, layout.dpr);
         self.scratch.iter_mut().for_each(Vec::clear);
         for (r, row) in frame.rows.iter().enumerate() {
             let out = &mut self.scratch;
@@ -914,6 +927,7 @@ impl WebGL2Renderer {
         for &loc in &brush.instance_attrs {
             ffi::gl_disable_vertex_attrib_array(gl, loc);
         }
+        complete
     }
 }
 

@@ -112,11 +112,21 @@ Krust is a Rust terminal emulator with a two-crate workspace:
   canvas work is skipped. `document.hidden` and `document.visibilityState`
   disagree in the background tab, so the former is the one to test. Coming
   back (`visibilitychange`, `focus`, or an `IntersectionObserver` fire) calls
-  `repaintOnReturn()`, which rebuilds WebGL and `repaint()`s. A `Reset`
+  `repaintOnReturn()`, which `repaint()`s, rebuilding WebGL first only if its
+  context was lost. A `Reset`
   control frame calls `reset_terminal`, which replaces the whole `Core`;
   without that the replayed log lands on top of the old screen. Until `Live`
   the page throws away query replies, clipboard requests and bells: they are
   old output's.
+- **Only changes are drawn.** `TerminalState` keeps the last frame it drew
+  and what else it depended on (layout, canvas size, palette version).
+  `render()` draws nothing when neither differs, and Canvas 2D repaints only
+  the rows that do, each clipped to its own box so no glyph leaks into a row
+  that is left alone. Anything that clears the canvas or recreates its objects
+  must call `invalidate()`; anything new that affects how cells look belongs in
+  `Frame` or `Look`. The page calls `repaint()` when the content may be lost.
+  The glyph atlas is baked again only when the cell size or pixel ratio
+  changes.
 - **Exit is not a disconnect.** After `Exit` the page must not reconnect, or it
   would start a new shell behind the user's back; Enter does.
 - **Cursor visibility, styles, and synchronized output.** Both renderers take
@@ -292,7 +302,7 @@ the `krust` FFI registry.
 | `process_bytes(bytes_ptr, bytes_len)` | Feed PTY output to the parser; draws nothing (i32) |
 | `take_replies()` | Query replies produced while parsing (boxed pair) |
 | `take_title()` | Latest `OSC 0`/`2` title not yet taken, else "" (boxed pair) |
-| `render()` / `repaint()` | Draw the current view (the page uses `repaint` only when the canvas may have lost its content) |
+| `render()` / `repaint()` | Draw what changed / everything (`repaint` when the canvas may have lost its content) |
 | `rebuild_webgl()` | Free and recreate the WebGL2 renderer (i32 result) |
 | `blink_tick()` | Advance the blink phase; `1` when the screen should change (i32) |
 | `sync_pending()` | `1` while the `?2026` sync gate withholds bytes (i32) |

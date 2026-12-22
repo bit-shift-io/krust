@@ -38,6 +38,8 @@ extern "C" {
     fn krust_ctx_set_fill_style(ctx: i32, ptr: *const u8, len: usize);
     fn krust_ctx_set_global_alpha(ctx: i32, a: f64);
     fn krust_ctx_fill_rect(ctx: i32, x: f64, y: f64, w: f64, h: f64);
+    fn krust_ctx_clip_rect(ctx: i32, x: f64, y: f64, w: f64, h: f64);
+    fn krust_ctx_restore(ctx: i32);
     fn krust_ctx_set_font(ctx: i32, ptr: *const u8, len: usize);
     fn krust_ctx_set_text_baseline(ctx: i32, ptr: *const u8, len: usize);
     fn krust_ctx_fill_text(ctx: i32, ptr: *const u8, len: usize, x: f64, y: f64);
@@ -232,6 +234,15 @@ pub(crate) fn ctx_set_fill_style(ctx: JsHandle, s: &str) {
 
 pub(crate) fn ctx_set_global_alpha(ctx: JsHandle, a: f64) {
     unsafe { krust_ctx_set_global_alpha(ctx, a) }
+}
+
+/// Clip to a rectangle until [`ctx_restore`].
+pub(crate) fn ctx_clip_rect(ctx: JsHandle, x: f64, y: f64, w: f64, h: f64) {
+    unsafe { krust_ctx_clip_rect(ctx, x, y, w, h) }
+}
+
+pub(crate) fn ctx_restore(ctx: JsHandle) {
+    unsafe { krust_ctx_restore(ctx) }
 }
 
 pub(crate) fn ctx_fill_rect(ctx: JsHandle, x: f64, y: f64, w: f64, h: f64) {

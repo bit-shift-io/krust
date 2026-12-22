@@ -4,6 +4,11 @@ exclude = ["vendor/vt100"]
 default-members = ["server"]
 resolver = "2"
 
+# The whole program as one unit: a smaller wasm client and server binary.
+[profile.release]
+lto = true
+codegen-units = 1
+
 [workspace.package]
 version = "0.1.0"
 edition = "2021"

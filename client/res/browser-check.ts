@@ -205,6 +205,18 @@ function preload() {
     T.exports = exports;
     return { module: result.module, instance: { exports } };
   };
+  // Count drawing work: whole frames, rectangles filled, textures made.
+  T.draws = T.fills = T.textures = 0;
+  const count = (proto: any, name: string, key: string) => {
+    const original = proto[name];
+    proto[name] = function (this: any, ...args: any[]) {
+      if (this.canvas?.id === "terminal-canvas") T[key]++;
+      return original.apply(this, args);
+    };
+  };
+  count(WebGL2RenderingContext.prototype, "clear", "draws");
+  count(WebGL2RenderingContext.prototype, "createTexture", "textures");
+  count(CanvasRenderingContext2D.prototype, "fillRect", "fills");
   // Test-side helpers.
   T.inject = (data: string, text = false) =>
     T.sockets.at(-1).dispatchEvent(
@@ -406,6 +418,84 @@ test("no results are left unfreed", async () => {
   await inject("\x1b[5n");
   await frame();
   equal(await page(() => (window as any).__t.boxes.size), 0, "boxes");
+});
+
+const counter = (name: string) => page((name) => (window as any).__t[name], name);
+const zero = () => page(() => { const T = (window as any).__t; T.draws = T.fills = T.textures = 0; });
+const screenshot = async () => (await send("browsingContext.captureScreenshot", { context })).data as string;
+
+for (const renderer of ["gl", "2d"]) {
+  test(`${renderer}: an unchanged screen is not redrawn`, async () => {
+    await open(`&r=${renderer}`);
+    await inject("some text\r\n");
+    await sleep(300);
+    await zero();
+    for (let i = 0; i < 3; i++) await exported("render");
+    await sleep(1200);
+    equal([await counter("draws"), await counter("fills")], [0, 0], "draws, fills");
+  });
+
+  test(`${renderer}: drawing only changes matches a full repaint`, async () => {
+    await open(`&r=${renderer}`);
+    // Page furniture that changes on its own.
+    await page(() => document.querySelectorAll("#status, #session-menu, #scrollbar").forEach((e) => e.remove()));
+    const steps = [
+      "\x1b[2J\x1b[Hplain \x1b[1;31mbold red\x1b[0m \x1b[3;4mitalic under\x1b[0m 中文 🙂\r\n┌──┐\r\n│gy│\r\n└──┘\r\n",
+      "typed",
+      "\x1b[1;1H\x1b[K",
+      "\x1b[3;2H\x1b[41m  \x1b[0m\x1b[2;30H▓▓",
+      "\x1b]4;1;#00ff00\x07",
+      "\x1b[60;1H" + "scrolling line\r\n".repeat(3),
+      "\x1b[?25l",
+      "\x1b[?25h\x1b[4 q",
+      "\x1b[2J",
+      "\x1b]104\x07after",
+    ];
+    for (const [i, step] of steps.entries()) {
+      await inject(step);
+      await frame();
+      const partial = await screenshot();
+      await exported("repaint");
+      await frame();
+      assert(partial === await screenshot(), `step ${i} left something stale`);
+    }
+  });
+}
+
+test("2d: typing redraws only the row it changed", async () => {
+  await open("&r=2d");
+  await inject("\x1b[41mred\x1b[0m\r\n".repeat(30));
+  await sleep(300);
+  await zero();
+  await inject("x");
+  await frame();
+  const fills = await counter("fills");
+  assert(fills > 0 && fills < 10, `fills: ${fills}`);
+});
+
+test("returning to the tab keeps a healthy renderer", async () => {
+  await open("&r=gl");
+  await sleep(300);
+  await zero();
+  const before = await calls("rebuild_webgl");
+  await page(() => dispatchEvent(new Event("focus")));
+  await sleep(300);
+  equal([await calls("rebuild_webgl") - before, await counter("textures")], [0, 0], "rebuilds, textures");
+  assert(await counter("draws") > 0, "nothing was redrawn");
+});
+
+test("a resize keeps the glyph atlas while cells keep their size", async () => {
+  await open("&r=gl");
+  await sleep(300);
+  await zero();
+  await send("browsingContext.setViewport", { context, viewport: { width: 700, height: 500 } });
+  try {
+    await sleep(500);
+    equal(await counter("textures"), 0, "textures");
+    assert(await counter("draws") > 0, "nothing was redrawn");
+  } finally {
+    await send("browsingContext.setViewport", { context, viewport: null });
+  }
 });
 
 test("an exited shell is not restarted until Enter", async () => {

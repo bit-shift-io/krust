@@ -5,6 +5,7 @@ use crate::color::{cell_visual, CellOverride};
 use crate::core::Core;
 use crate::cursor::{CursorShape, CursorStyle};
 
+#[derive(PartialEq)]
 pub(crate) struct Row {
     pub(crate) cells: Vec<vt100::Cell>,
     /// Inclusive selected columns, covering whole characters.
@@ -13,6 +14,7 @@ pub(crate) struct Row {
     pub(crate) cursor: Option<(u16, CursorStyle)>,
 }
 
+#[derive(PartialEq)]
 pub(crate) struct Frame {
     pub(crate) rows: Vec<Row>,
 }

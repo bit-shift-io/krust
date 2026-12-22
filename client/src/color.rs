@@ -33,6 +33,17 @@ impl Default for Palette {
 
 thread_local! {
     static PALETTE: std::cell::RefCell<Palette> = std::cell::RefCell::new(Palette::default());
+    static PALETTE_VERSION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Changes whenever the palette may have, which recolours cells that are
+/// otherwise unchanged.
+pub(crate) fn palette_version() -> u64 {
+    PALETTE_VERSION.get()
+}
+
+fn palette_changed() {
+    PALETTE_VERSION.set(PALETTE_VERSION.get().wrapping_add(1));
 }
 
 /// The active color for an ANSI index, honouring any `OSC 4` override.
@@ -53,6 +64,7 @@ pub(crate) fn default_bg() -> u32 {
 /// Restore the built-in palette. Called on terminal reset so an app that
 /// recolored the palette does not leak into the next session.
 pub(crate) fn reset_palette() {
+    palette_changed();
     PALETTE.with(|p| *p.borrow_mut() = Palette::default());
 }
 
@@ -138,6 +150,8 @@ pub(crate) fn apply_dynamic_color(params: &[&[u8]]) -> bool {
     let Some((&kind, rest)) = params.split_first() else {
         return false;
     };
+    // Also bumped by sequences that change nothing, which only costs a redraw.
+    palette_changed();
     let index = |p: &[u8]| {
         std::str::from_utf8(p)
             .ok()

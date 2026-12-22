@@ -294,11 +294,13 @@ pub extern "C" fn render() {
     with_state(draw);
 }
 
-/// Draw everything again, whatever the canvas holds. The same as [`render`]
-/// while every draw is a full one.
+/// Draw everything again, for when the canvas may have lost its content.
 #[no_mangle]
 pub extern "C" fn repaint() {
-    with_state(draw);
+    with_state(|s| {
+        s.invalidate();
+        draw(s);
+    });
 }
 
 /// Advance the blink phase. Returns `1` when that changed what should be on

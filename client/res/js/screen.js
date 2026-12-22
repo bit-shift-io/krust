@@ -136,21 +136,13 @@ canvas.addEventListener('webglcontextrestored', () => {
     try { fit(); } catch (_) {}
 });
 
-// Full repaint of everything when the tab comes back. `repaint` is a
-// complete redraw from the parser state rather than a diff — which is what we want after a stretch
-// where nothing was drawn. Rebuild the renderer first if the WebGL
-// context was dropped while hidden: painting into a lost context is a
-// silent no-op, so without this the tab can come back blank.
+// Full repaint when the tab comes back, rebuilding the renderer only if its
+// context was dropped meanwhile: a rebuild bakes the glyph atlas again.
 function repaintOnReturn() {
-    try { rebuild_webgl(); } catch (e) { reportRenderError(e); }
+    try {
+        if (webgl_context_lost() === 1) rebuild_webgl();
+    } catch (e) { reportRenderError(e); }
     try { repaint(); } catch (e) { reportRenderError(e); }
-    // Also force another repaint shortly after in case of timing issues
-    setTimeout(() => {
-        try { repaint(); } catch (e) { reportRenderError(e); }
-    }, 50);
-    setTimeout(() => {
-        try { repaint(); } catch (e) { reportRenderError(e); }
-    }, 150);
 }
 
 // Visual bell: a brief brightness flash when the app rings BEL (0x07)

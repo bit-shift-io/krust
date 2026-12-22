@@ -94,6 +94,16 @@ let freeSlots = [];
     krust_ctx_set_global_alpha: (ctx, a) => {
       getObject(ctx).globalAlpha = a;
     },
+    krust_ctx_clip_rect: (ctx, x, y, w, h) => {
+      const c = getObject(ctx);
+      c.save();
+      c.beginPath();
+      c.rect(x, y, w, h);
+      c.clip();
+    },
+    krust_ctx_restore: (ctx) => {
+      getObject(ctx).restore();
+    },
     krust_ctx_fill_rect: (ctx, x, y, w, h) => {
       getObject(ctx).fillRect(x, y, w, h);
     },
