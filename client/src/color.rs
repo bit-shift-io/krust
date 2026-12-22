@@ -37,11 +37,7 @@ thread_local! {
 
 /// The active color for an ANSI index, honouring any `OSC 4` override.
 pub(crate) fn resolved_indexed(idx: u8) -> u32 {
-    PALETTE.with(|p| {
-        p.borrow()
-            .indexed[idx as usize]
-            .unwrap_or_else(|| xterm_palette(idx))
-    })
+    PALETTE.with(|p| p.borrow().indexed[idx as usize].unwrap_or_else(|| xterm_palette(idx)))
 }
 
 /// The active default foreground color, honouring any `OSC 10` override.
@@ -131,37 +127,55 @@ fn parse_hex_component(s: &str) -> Option<u8> {
     Some(((v * 255) / max) as u8)
 }
 
-/// Apply an `OSC 4` / `OSC 10` / `OSC 11` / `OSC 12` color-set sequence.
+/// Apply a palette sequence: set with `OSC 4` / `10` / `11`, reset with
+/// `OSC 104` / `110` / `111`.
 ///
-/// `params` is the OSC body split on `;`: `["4", idx, spec, ...]` or
-/// `["10"|"11"|"12", spec]`. A `?` spec is a query and is ignored here (the
-/// query responder answers it). Returns true when the palette changed.
+/// `params` is the OSC body split on `;`: `["4", idx, spec, ...]`,
+/// `["10"|"11", spec]` or `["104", idx, ...]` (all of them when none is
+/// named). A `?` spec is a query and is ignored here. Returns true when the
+/// sequence was one of these.
 pub(crate) fn apply_dynamic_color(params: &[&[u8]]) -> bool {
-    let Some(kind) = params.first() else {
+    let Some((&kind, rest)) = params.split_first() else {
         return false;
     };
-    match *kind {
+    let index = |p: &[u8]| {
+        std::str::from_utf8(p)
+            .ok()
+            .and_then(|s| s.trim().parse::<u8>().ok())
+    };
+    match kind {
         b"4" => {
             let mut changed = false;
-            let mut i = 1;
-            while i + 1 < params.len() {
-                let idx = std::str::from_utf8(params[i])
-                    .ok()
-                    .and_then(|s| s.trim().parse::<u8>().ok());
-                if let Some(idx) = idx {
-                    if params[i + 1] != b"?" {
-                        if let Some(rgb) = parse_color_spec(params[i + 1]) {
-                            PALETTE.with(|p| p.borrow_mut().indexed[idx as usize] = Some(rgb));
-                            changed = true;
-                        }
-                    }
+            for pair in rest.as_chunks::<2>().0 {
+                if let (Some(idx), Some(rgb)) = (index(pair[0]), parse_color_spec(pair[1])) {
+                    PALETTE.with(|p| p.borrow_mut().indexed[idx as usize] = Some(rgb));
+                    changed = true;
                 }
-                i += 2;
             }
             changed
         }
         b"10" => set_default(params, true),
         b"11" => set_default(params, false),
+        b"104" => {
+            PALETTE.with(|p| {
+                let indexed = &mut p.borrow_mut().indexed;
+                if rest.iter().all(|r| r.is_empty()) {
+                    *indexed = [None; 256];
+                }
+                for idx in rest.iter().filter_map(|p| index(p)) {
+                    indexed[idx as usize] = None;
+                }
+            });
+            true
+        }
+        b"110" => {
+            PALETTE.with(|p| p.borrow_mut().default_fg = DEFAULT_FG);
+            true
+        }
+        b"111" => {
+            PALETTE.with(|p| p.borrow_mut().default_bg = DEFAULT_BG);
+            true
+        }
         _ => false,
     }
 }
@@ -215,28 +229,45 @@ pub(crate) enum CellOverride {
 /// Selection highlight text color (black over the original foreground).
 pub(crate) const SELECTION_FG: u32 = 0x000000;
 
-/// Resolved `(fg, bg)` colors for a cell after applying the cursor/selection
-/// override. Shared by the Canvas 2D and WebGL2 renderers so both paint the
-/// same colors for the same cell state:
-///   Cursor:   fg = original bg, bg = original fg (block cursor)
-///   Selected: fg = black,       bg = original fg
+/// Two parts `fg` to one part `bg`: how SGR 2 (dim) text is drawn.
+fn dimmed(fg: u32, bg: u32) -> u32 {
+    let mix = |shift: u32| {
+        let (f, b) = ((fg >> shift) & 0xff, (bg >> shift) & 0xff);
+        ((f * 2 + b) / 3) << shift
+    };
+    mix(16) | mix(8) | mix(0)
+}
+
+/// Resolved `(fg, bg)` colors for a cell after reverse video, dim and the
+/// cursor/selection override. Shared by both renderers:
+///   Cursor:   the cell's colors swapped (block cursor)
+///   Selected: black on the cell's foreground; a reverse-video cell swaps back
+///             instead, or its highlight would be black on the background
 pub(crate) fn cell_visual(
     cell: Option<&vt100::Cell>,
     default_fg: u32,
     default_bg: u32,
     override_: CellOverride,
 ) -> (u32, u32) {
-    let (fg0, bg0) = match cell {
+    let (mut fg, mut bg) = match cell {
         Some(c) => (
             cell_fg_rgb(c, default_fg),
             color_to_rgb(c.bgcolor(), default_bg),
         ),
         None => (default_fg, default_bg),
     };
+    let inverse = cell.is_some_and(vt100::Cell::inverse);
+    if inverse {
+        std::mem::swap(&mut fg, &mut bg);
+    }
+    if cell.is_some_and(vt100::Cell::dim) {
+        fg = dimmed(fg, bg);
+    }
     match override_ {
-        CellOverride::Normal => (fg0, bg0),
-        CellOverride::Selected => (SELECTION_FG, fg0),
-        CellOverride::Cursor => (bg0, fg0),
+        CellOverride::Normal => (fg, bg),
+        CellOverride::Selected if inverse => (bg, fg),
+        CellOverride::Selected => (SELECTION_FG, fg),
+        CellOverride::Cursor => (bg, fg),
     }
 }
 
@@ -323,5 +354,76 @@ mod tests {
         reset_palette();
         assert_eq!(default_fg(), DEFAULT_FG);
         assert_eq!(default_bg(), DEFAULT_BG);
+    }
+
+    fn cell_of(sgr: &str) -> vt100::Cell {
+        let mut p = Parser::new(1, 2, 0);
+        p.process(format!("\x1b[{sgr}mX").as_bytes());
+        p.screen().cell(0, 0).unwrap().clone()
+    }
+
+    #[test]
+    fn reverse_video_swaps_colors() {
+        let normal = |sgr| {
+            cell_visual(
+                Some(&cell_of(sgr)),
+                DEFAULT_FG,
+                DEFAULT_BG,
+                CellOverride::Normal,
+            )
+        };
+        assert_eq!(normal("7"), (DEFAULT_BG, DEFAULT_FG));
+        assert_eq!(normal("31;44;7"), (0x0000EE, 0xCD0000));
+        // Selection and cursor stay distinguishable from the unselected cell.
+        for o in [CellOverride::Selected, CellOverride::Cursor] {
+            let got = cell_visual(Some(&cell_of("7")), DEFAULT_FG, DEFAULT_BG, o);
+            assert_eq!(got, (DEFAULT_FG, DEFAULT_BG), "{o:?}");
+        }
+    }
+
+    #[test]
+    fn dim_moves_the_foreground_towards_the_background() {
+        let (fg, _) = cell_visual(
+            Some(&cell_of("2;38;2;255;255;255")),
+            0,
+            0x000000,
+            CellOverride::Normal,
+        );
+        assert_eq!(fg, 0xaaaaaa);
+    }
+
+    #[test]
+    fn osc104_110_111_reset_colors() {
+        reset_palette();
+        apply_dynamic_color(&[b"4", b"1", b"#111111", b"2", b"#222222"]);
+        assert!(apply_dynamic_color(&[b"104", b"1"]));
+        assert_eq!(
+            (resolved_indexed(1), resolved_indexed(2)),
+            (0xCD0000, 0x222222)
+        );
+        assert!(apply_dynamic_color(&[b"104"]));
+        assert_eq!(resolved_indexed(2), 0x00CD00);
+        apply_dynamic_color(&[b"10", b"#010203"]);
+        apply_dynamic_color(&[b"11", b"#040506"]);
+        apply_dynamic_color(&[b"110"]);
+        apply_dynamic_color(&[b"111"]);
+        assert_eq!((default_fg(), default_bg()), (DEFAULT_FG, DEFAULT_BG));
+    }
+
+    #[test]
+    fn default_indexed_and_true_colors() {
+        assert_eq!(color_to_rgb(vt100::Color::Default, 0x123456), 0x123456);
+        assert_eq!(color_to_rgb(vt100::Color::Idx(1), 0), 0xCD0000);
+        assert_eq!(color_to_rgb(vt100::Color::Rgb(255, 0, 128), 0), 0xFF0080);
+        assert_eq!(xterm_palette(12), 0x5C5CFF);
+        assert_eq!(xterm_palette(196), 0xFF0000);
+        assert_eq!(xterm_palette(255), 0xEEEEEE);
+    }
+
+    #[test]
+    fn bold_base_colors_render_as_bright() {
+        let cell = cell_of("1;34");
+        assert_eq!(cell_fg_rgb(&cell, 0), 0x5C5CFF);
+        assert_eq!(cell_fg_rgb(&cell_of("34"), 0), 0x0000EE);
     }
 }

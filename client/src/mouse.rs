@@ -264,10 +264,9 @@ mod tests {
         let mode = MouseProtocolMode::Press;
         let enc = MouseProtocolEncoding::Default;
         // Modifiers are cleared, not encoded.
-        let report = mouse_report(mode, enc, MouseKind::Press, 0, 4, 2, 24, 80, MOD_SHIFT)
-            .unwrap();
+        let report = mouse_report(mode, enc, MouseKind::Press, 0, 4, 2, 24, 80, MOD_SHIFT).unwrap();
         assert_eq!(report, b"\x1b[M\x20$\x22"); // code 0+32, col 4+32, row 2+32
-        // No releases, no motion, no wheel.
+                                                // No releases, no motion, no wheel.
         assert!(mouse_report(mode, enc, MouseKind::Release, 0, 4, 2, 24, 80, 0).is_none());
         assert!(mouse_report(mode, enc, MouseKind::Motion, 0, 4, 2, 24, 80, 0).is_none());
         assert!(mouse_report(mode, enc, MouseKind::Wheel, 0, 4, 2, 24, 80, 0).is_none());
@@ -311,20 +310,18 @@ mod tests {
 
     #[test]
     fn no_protocol_reports_nothing() {
-        assert!(
-            mouse_report(
-                MouseProtocolMode::None,
-                MouseProtocolEncoding::Sgr,
-                MouseKind::Press,
-                0,
-                4,
-                2,
-                24,
-                80,
-                0
-            )
-            .is_none()
-        );
+        assert!(mouse_report(
+            MouseProtocolMode::None,
+            MouseProtocolEncoding::Sgr,
+            MouseKind::Press,
+            0,
+            4,
+            2,
+            24,
+            80,
+            0
+        )
+        .is_none());
     }
 
     #[test]
@@ -363,20 +360,18 @@ mod tests {
             b"\x1b[M#$\x22"
         );
         // Column 224 → 256 does not fit a byte: no report at all.
-        assert!(
-            mouse_report(
-                MouseProtocolMode::PressRelease,
-                enc,
-                MouseKind::Press,
-                0,
-                224,
-                2,
-                24,
-                300,
-                0
-            )
-            .is_none()
-        );
+        assert!(mouse_report(
+            MouseProtocolMode::PressRelease,
+            enc,
+            MouseKind::Press,
+            0,
+            224,
+            2,
+            24,
+            300,
+            0
+        )
+        .is_none());
         // 223 still fits (255).
         assert!(mouse_report(
             MouseProtocolMode::PressRelease,
@@ -411,7 +406,12 @@ mod tests {
         let mut expected = b"\x1b[M".to_vec();
         for value in [32u32, 332, 34] {
             let mut buf = [0u8; 4];
-            expected.extend_from_slice(char::from_u32(value).unwrap().encode_utf8(&mut buf).as_bytes());
+            expected.extend_from_slice(
+                char::from_u32(value)
+                    .unwrap()
+                    .encode_utf8(&mut buf)
+                    .as_bytes(),
+            );
         }
         assert_eq!(report, expected);
     }
@@ -471,20 +471,18 @@ mod tests {
         parser.process(b"\x1b[?1002l\x1b[?1000l\x1b[?1006l");
         let screen = parser.screen();
         assert_eq!(screen.mouse_protocol_mode(), MouseProtocolMode::None);
-        assert!(
-            mouse_report(
-                screen.mouse_protocol_mode(),
-                screen.mouse_protocol_encoding(),
-                MouseKind::Press,
-                0,
-                5,
-                3,
-                24,
-                80,
-                0
-            )
-            .is_none()
-        );
+        assert!(mouse_report(
+            screen.mouse_protocol_mode(),
+            screen.mouse_protocol_encoding(),
+            MouseKind::Press,
+            0,
+            5,
+            3,
+            24,
+            80,
+            0
+        )
+        .is_none());
     }
 
     #[test]
@@ -492,25 +490,23 @@ mod tests {
         let mut parser = vt100::Parser::new(24, 80, 0);
         parser.process(b"\x1b[?1000h\x1b[?1006h");
         let screen = parser.screen();
-        assert_eq!(screen.mouse_protocol_mode(), MouseProtocolMode::PressRelease);
         assert_eq!(
-            screen.mouse_protocol_encoding(),
-            MouseProtocolEncoding::Sgr
+            screen.mouse_protocol_mode(),
+            MouseProtocolMode::PressRelease
         );
+        assert_eq!(screen.mouse_protocol_encoding(), MouseProtocolEncoding::Sgr);
         // Motion is not wanted, even with a button held.
-        assert!(
-            mouse_report(
-                screen.mouse_protocol_mode(),
-                screen.mouse_protocol_encoding(),
-                MouseKind::Motion,
-                0,
-                5,
-                3,
-                24,
-                80,
-                0
-            )
-            .is_none()
-        );
+        assert!(mouse_report(
+            screen.mouse_protocol_mode(),
+            screen.mouse_protocol_encoding(),
+            MouseKind::Motion,
+            0,
+            5,
+            3,
+            24,
+            80,
+            0
+        )
+        .is_none());
     }
 }

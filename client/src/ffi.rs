@@ -45,7 +45,15 @@ extern "C" {
     fn krust_tm_width(tm: i32) -> f64;
     fn krust_tm_ascent(tm: i32) -> f64;
     fn krust_tm_descent(tm: i32) -> f64;
-    fn krust_ctx_get_image_data(ctx: i32, x: f64, y: f64, w: f64, h: f64, out: *mut u8, cap: usize) -> usize;
+    fn krust_ctx_get_image_data(
+        ctx: i32,
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+        out: *mut u8,
+        cap: usize,
+    ) -> usize;
 
     // --- WebGL2 -----------------------------------------------------------
     fn krust_gl_create_program(gl: i32) -> i32;
@@ -63,7 +71,13 @@ extern "C" {
     fn krust_gl_create_buffer(gl: i32) -> i32;
     fn krust_gl_bind_buffer(gl: i32, target: u32, buf: i32);
     fn krust_gl_buffer_data_f32(gl: i32, target: u32, ptr: *const f32, count: usize, usage: u32);
-    fn krust_gl_buffer_sub_data_f32(gl: i32, target: u32, offset: usize, ptr: *const f32, count: usize);
+    fn krust_gl_buffer_sub_data_f32(
+        gl: i32,
+        target: u32,
+        offset: usize,
+        ptr: *const f32,
+        count: usize,
+    );
     fn krust_gl_create_texture(gl: i32) -> i32;
     fn krust_gl_bind_texture(gl: i32, target: u32, tex: i32);
     fn krust_gl_tex_parameteri(gl: i32, target: u32, pname: u32, param: i32);
@@ -94,8 +108,6 @@ extern "C" {
         ptr: *const u8,
         len: usize,
     );
-    #[cfg(target_arch = "wasm32")]
-    fn krust_gl_pixel_storei(gl: i32, pname: u32, param: i32);
     fn krust_gl_active_texture(gl: i32, unit: u32);
     fn krust_gl_uniform1f(gl: i32, loc: i32, f: f32);
     fn krust_gl_uniform1i(gl: i32, loc: i32, i: i32);
@@ -114,11 +126,20 @@ extern "C" {
         offset: i64,
     );
     fn krust_gl_vertex_attrib_divisor(gl: i32, index: u32, divisor: u32);
-    fn krust_gl_draw_arrays_instanced(gl: i32, mode: u32, first: i32, count: i32, instance_count: i32);
+    fn krust_gl_draw_arrays_instanced(
+        gl: i32,
+        mode: u32,
+        first: i32,
+        count: i32,
+        instance_count: i32,
+    );
     fn krust_gl_clear(gl: i32, mask: u32);
     fn krust_gl_clear_color(gl: i32, r: f32, g: f32, b: f32, a: f32);
     fn krust_gl_viewport(gl: i32, x: i32, y: i32, w: i32, h: i32);
     fn krust_gl_delete_texture(gl: i32, tex: i32);
+    fn krust_gl_delete_buffer(gl: i32, buf: i32);
+    fn krust_gl_delete_program(gl: i32, pr: i32);
+    fn krust_gl_delete_shader(gl: i32, sh: i32);
 }
 
 fn ptr_len(s: &str) -> (*const u8, usize) {
@@ -252,7 +273,14 @@ pub(crate) fn tm_descent(tm: JsHandle) -> f64 {
 
 /// Read `ImageData` RGBA pixels into `out`. Returns the number of bytes
 /// written (0 when the readback is unavailable).
-pub(crate) fn ctx_get_image_data(ctx: JsHandle, x: f64, y: f64, w: f64, h: f64, out: &mut [u8]) -> usize {
+pub(crate) fn ctx_get_image_data(
+    ctx: JsHandle,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    out: &mut [u8],
+) -> usize {
     unsafe { krust_ctx_get_image_data(ctx, x, y, w, h, out.as_mut_ptr(), out.len()) }
 }
 
@@ -344,9 +372,9 @@ pub(crate) fn gl_tex_parameteri(gl: JsHandle, target: u32, pname: u32, param: i3
     unsafe { krust_gl_tex_parameteri(gl, target, pname, param) }
 }
 
-/// `gl.texImage2D(..., UNSIGNED_BYTE, src)` with an `ALPHA`-format texture.
+/// `gl.texImage2D(..., UNSIGNED_BYTE, src)` (the runtime passes the format through).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn gl_tex_image_2d_alpha(
+pub(crate) fn gl_tex_image_2d(
     gl: JsHandle,
     target: u32,
     level: i32,
@@ -360,15 +388,25 @@ pub(crate) fn gl_tex_image_2d_alpha(
 ) {
     unsafe {
         krust_gl_tex_image_2d_alpha(
-            gl, target, level, internalformat, w, h, border, format, type_,
-            data.as_ptr(), data.len(),
+            gl,
+            target,
+            level,
+            internalformat,
+            w,
+            h,
+            border,
+            format,
+            type_,
+            data.as_ptr(),
+            data.len(),
         )
     }
 }
 
-/// `gl.texSubImage2D(..., UNSIGNED_BYTE, src)` into an `ALPHA`-format texture.
+/// `gl.texSubImage2D(..., UNSIGNED_BYTE, src)` (the runtime passes the format through).
 #[cfg(target_arch = "wasm32")]
-pub(crate) fn gl_tex_sub_image_2d_alpha(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gl_tex_sub_image_2d(
     gl: JsHandle,
     target: u32,
     level: i32,
@@ -382,17 +420,19 @@ pub(crate) fn gl_tex_sub_image_2d_alpha(
 ) {
     unsafe {
         krust_gl_tex_sub_image_2d_alpha(
-            gl, target, level, xoffset, yoffset, w, h, format, type_,
-            data.as_ptr(), data.len(),
+            gl,
+            target,
+            level,
+            xoffset,
+            yoffset,
+            w,
+            h,
+            format,
+            type_,
+            data.as_ptr(),
+            data.len(),
         )
     }
-}
-
-/// `gl.pixelStorei(pname, param)` — used to set `UNPACK_ALIGNMENT = 1` before
-/// uploading glyph rows whose width is not a multiple of 4.
-#[cfg(target_arch = "wasm32")]
-pub(crate) fn gl_pixel_storei(gl: JsHandle, pname: u32, param: i32) {
-    unsafe { krust_gl_pixel_storei(gl, pname, param) }
 }
 
 pub(crate) fn gl_active_texture(gl: JsHandle, unit: u32) {
@@ -445,7 +485,13 @@ pub(crate) fn gl_vertex_attrib_divisor(gl: JsHandle, index: u32, divisor: u32) {
     unsafe { krust_gl_vertex_attrib_divisor(gl, index, divisor) }
 }
 
-pub(crate) fn gl_draw_arrays_instanced(gl: JsHandle, mode: u32, first: i32, count: i32, instance_count: i32) {
+pub(crate) fn gl_draw_arrays_instanced(
+    gl: JsHandle,
+    mode: u32,
+    first: i32,
+    count: i32,
+    instance_count: i32,
+) {
     unsafe { krust_gl_draw_arrays_instanced(gl, mode, first, count, instance_count) }
 }
 
@@ -463,4 +509,16 @@ pub(crate) fn gl_viewport(gl: JsHandle, x: i32, y: i32, w: i32, h: i32) {
 
 pub(crate) fn gl_delete_texture(gl: JsHandle, tex: JsHandle) {
     unsafe { krust_gl_delete_texture(gl, tex) }
+}
+
+pub(crate) fn gl_delete_buffer(gl: JsHandle, buf: JsHandle) {
+    unsafe { krust_gl_delete_buffer(gl, buf) }
+}
+
+pub(crate) fn gl_delete_program(gl: JsHandle, pr: JsHandle) {
+    unsafe { krust_gl_delete_program(gl, pr) }
+}
+
+pub(crate) fn gl_delete_shader(gl: JsHandle, sh: JsHandle) {
+    unsafe { krust_gl_delete_shader(gl, sh) }
 }

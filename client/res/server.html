@@ -45,9 +45,9 @@
             window.KRUST_RUNTIME.imports
         );
         window.KRUST_RUNTIME.install(wasm.instance.exports.memory);
-        const { init, set_renderer_mode, rebuild_webgl, process_bytes, query_replies, handle_resize, repaint,
+        const { init, set_renderer_mode, rebuild_webgl, process_bytes, take_replies, handle_resize, repaint,
                 blink_tick, sync_pending, flush_sync,
-                webgl_context_lost, reset_terminal, reset_prev_screen,
+                webgl_context_lost, reset_terminal,
                 handle_click,
                 key_to_bytes, set_selection, selected_text, clear_selection,
                 cell_has_text,
@@ -298,19 +298,11 @@
             fit();
             lastRenderTime = performance.now();
             repaintOnReturn();
-            // Reset prev_screen to None so the dirty cell mechanism starts
-            // with a fresh state after the tab has been hidden, rather than
-            // comparing against stale state from before the hide.
-            try { reset_prev_screen(); } catch (_) {}
         });
         document.addEventListener('visibilitychange', () => {
             if (!document.hidden) {
                 fit();
                 repaintOnReturn();
-                // Reset prev_screen to None so the dirty cell mechanism starts
-                // with a fresh state after the tab has been hidden, rather than
-                // comparing against stale state from before the hide.
-                try { reset_prev_screen(); } catch (_) {}
             }
         });
         if ('IntersectionObserver' in window) {
@@ -656,6 +648,17 @@
             handleWsData(data);
         }
 
+        // Answer the device queries the parser has just come across.
+        function sendReplies() {
+            const boxPtr = take_replies();
+            if (boxPtr === 0) return;
+            const { dataPtr, dataLen, box } = exportBoxedPair(boxPtr);
+            const reps = readBytesCopy(dataPtr, dataLen);
+            free_memory(dataPtr, dataLen);
+            free_result(box);
+            if (reps.length && ws && ws.readyState === 1) ws.send(reps);
+        }
+
         function handleWsData(ev) {
             bytesIn += ev.byteLength;
             const inData = new Uint8Array(ev);
@@ -663,19 +666,9 @@
             const bytePtr = alloc(byteLen);
             const wasmBuf = new Uint8Array(mem.buffer, bytePtr, byteLen);
             wasmBuf.set(inData);
-            const boxPtr = query_replies(bytePtr, byteLen);
+            process_bytes(bytePtr, byteLen);
             dealloc(bytePtr, byteLen);
-            if (boxPtr !== 0) {
-                const { dataPtr, dataLen, box } = exportBoxedPair(boxPtr);
-                const reps = readBytesCopy(dataPtr, dataLen);
-                free_memory(dataPtr, dataLen);
-                free_result(box);
-                if (reps.length && ws && ws.readyState === 1) ws.send(reps);
-            }
-            const inPtr = alloc(inData.length);
-            new Uint8Array(mem.buffer, inPtr, inData.length).set(inData);
-            process_bytes(inPtr, inData.length);
-            dealloc(inPtr, inData.length);
+            sendReplies();
             scheduleRender();
             // ?2026 synchronized output: wasm holds a frame's bytes
             // until its end marker arrives so a render never lands
@@ -687,7 +680,7 @@
                     if (syncFlushTimer === null) {
                         syncFlushTimer = setTimeout(() => {
                             syncFlushTimer = null;
-                            try { flush_sync(); console.log('krust sync stall flush'); } catch (_) {}
+                            try { flush_sync(); sendReplies(); console.log('krust sync stall flush'); } catch (_) {}
                             scheduleRender();
                         }, 300);
                     }

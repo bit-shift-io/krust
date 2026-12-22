@@ -1,27 +1,15 @@
 // Cursor styles (DECSCUSR) and synchronized output (?2026) gating.
 //
-// `vt100` implements neither feature:
+// `vt100` applies `CSI ? 2026 h/l` (synchronized output) as a no-op private
+// mode, so every write would land on the screen immediately, and a TUI frame
+// spanning several `process_bytes` calls (the normal case, since the server
+// broadcasts the PTY in 1024-byte reads) would be rendered half-painted.
+// [`SyncGate`] holds the bytes of a synchronized frame until its end marker
+// arrives. It is bounded: an unterminated frame is force-fed after
+// [`MAX_SYNC_BUFFER`] bytes, and the page arms a 300 ms stall timer that calls
+// `flush_sync`, so a dying app can never freeze the screen.
 //
-//   * It parses `CSI Ps SP q` (DECSCUSR) as an unknown final and discards it,
-//     so the renderer would never learn that the application asked for an
-//     underline or bar cursor.
-//   * It applies `CSI ? 2026 h/l` (synchronized output) as a no-op private
-//     mode, so every write lands on the screen immediately. A TUI frame that
-//     spans several `process_bytes` calls — which is the normal case, since
-//     the server broadcasts the PTY in 1024-byte reads — would therefore be
-//     rendered half-painted, with the cursor sitting wherever the partial
-//     diff happened to stop.
-//
-// This module owns both gaps:
-//
-//   * [`SyncGate`] holds the bytes of a synchronized frame until its end
-//     marker arrives, so the parser (and the render scheduled after it) only
-//     ever sees complete frames. The gate is bounded: an unterminated frame
-//     is force-fed after [`MAX_SYNC_BUFFER`] bytes, and the page arms a 300 ms
-//     stall timer after every chunk that calls `flush_sync`, so a dying app
-//     can never freeze the screen.
-//   * [`apply_decscusr`] scans for DECSCUSR and records the request in a
-//     [`CursorStyle`], carrying partial sequences across chunk boundaries.
+// [`CursorStyle`] is what `CSI Ps SP q` (DECSCUSR) selects.
 
 use std::borrow::Cow;
 
@@ -137,94 +125,6 @@ pub(crate) fn strip_rect(
     }
 }
 
-/// Scan `bytes` for complete `CSI Ps SP q` sequences and update `style`.
-///
-/// Sequences that may straddle a chunk boundary are carried in `carry`; the
-/// returned slice is what may be handed to the parser now (it reborrows
-/// `bytes` on the common path, so an unsplit stream costs no allocation).
-pub(crate) fn apply_decscusr<'a>(
-    bytes: &'a [u8],
-    carry: &mut Vec<u8>,
-    style: &mut CursorStyle,
-) -> Cow<'a, [u8]> {
-    if carry.is_empty() {
-        let hold = partial_decscusr_suffix(bytes);
-        if hold == 0 {
-            scan_decscusr(bytes, style);
-            return Cow::Borrowed(bytes);
-        }
-        let cut = bytes.len() - hold;
-        scan_decscusr(&bytes[..cut], style);
-        carry.extend_from_slice(&bytes[cut..]);
-        return Cow::Owned(bytes[..cut].to_vec());
-    }
-
-    let mut feed = std::mem::take(carry);
-    feed.extend_from_slice(bytes);
-    let hold = partial_decscusr_suffix(&feed);
-    let cut = feed.len() - hold;
-    scan_decscusr(&feed[..cut], style);
-    if hold > 0 {
-        carry.extend_from_slice(&feed[cut..]);
-    }
-    Cow::Owned(feed[..cut].to_vec())
-}
-
-/// Length of the trailing run that is a proper prefix of `CSI Ps SP q`
-/// (i.e. could still become one), else 0.
-fn partial_decscusr_suffix(feed: &[u8]) -> usize {
-    let Some(last) = feed.iter().rposition(|&b| b == 0x1b) else {
-        return 0;
-    };
-    let tail = &feed[last..];
-    if tail.len() >= 6 {
-        // Longest possible hold is "ESC [ P P P " — anything longer than a
-        // plausible `Ps SP` tail can no longer become a DECSCUSR.
-        return 0;
-    }
-    if tail.len() == 1 {
-        return 1; // "ESC"
-    }
-    if tail[1] != b'[' {
-        return 0;
-    }
-    // "ESC [" alone, or "ESC [" digits, or "ESC [" digits " ".
-    let rest = &tail[2..];
-    let digits_end = rest
-        .iter()
-        .position(|&b| !b.is_ascii_digit())
-        .unwrap_or(rest.len());
-    if digits_end == rest.len() {
-        return tail.len();
-    }
-    if digits_end + 1 == rest.len() && rest[digits_end] == b' ' {
-        return tail.len();
-    }
-    0
-}
-
-fn scan_decscusr(bytes: &[u8], style: &mut CursorStyle) {
-    let mut i = 0;
-    while i + 1 < bytes.len() {
-        if bytes[i] == 0x1b && bytes[i + 1] == b'[' {
-            let mut k = i + 2;
-            while k < bytes.len() && bytes[k].is_ascii_digit() {
-                k += 1;
-            }
-            if k + 1 < bytes.len() && bytes[k] == b' ' && bytes[k + 1] == b'q' {
-                let ps: u32 = std::str::from_utf8(&bytes[i + 2..k])
-                    .ok()
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(0);
-                *style = CursorStyle::from_decscusr(ps);
-                i = k + 2;
-                continue;
-            }
-        }
-        i += 1;
-    }
-}
-
 /// Holds the body of a synchronized-output frame until its end marker shows
 /// up, so the parser only ever receives whole frames.
 pub(crate) struct SyncGate {
@@ -317,10 +217,6 @@ impl SyncGate {
         self.in_sync = false;
         std::mem::take(&mut self.buf)
     }
-
-    pub(crate) fn reset(&mut self) {
-        let _ = self.flush();
-    }
 }
 
 /// Length of the trailing run that is a proper prefix of `marker`, else 0.
@@ -346,58 +242,6 @@ fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn style_of(chunks: &[&[u8]]) -> (CursorStyle, Vec<u8>) {
-        let mut carry = Vec::new();
-        let mut style = CursorStyle::default();
-        let mut fed = Vec::new();
-        for c in chunks {
-            fed.extend_from_slice(&apply_decscusr(c, &mut carry, &mut style));
-        }
-        (style, fed)
-    }
-
-    #[test]
-    fn decscusr_updates_style() {
-        let (style, fed) = style_of(&[b"\x1b[4 q"]);
-        assert_eq!(style, CursorStyle::from_decscusr(4));
-        assert_eq!(fed, b"\x1b[4 q"); // sequence passes through to vt100 too
-    }
-
-    #[test]
-    fn decscusr_split_across_chunks() {
-        let (style, fed) = style_of(&[b"\x1b[3", b" qtext"]);
-        assert_eq!(style.shape, CursorShape::Underline);
-        assert!(style.blink);
-        assert_eq!(fed, b"\x1b[3 qtext");
-    }
-
-    #[test]
-    fn decscusr_ignores_xtversion_query() {
-        // `CSI > 0 q` is XTVERSION, not a cursor style.
-        let (style, _) = style_of(&[b"\x1b[>0q"]);
-        assert_eq!(style, CursorStyle::default());
-    }
-
-    #[test]
-    fn decscusr_out_of_range_restores_default() {
-        let mut style = CursorStyle::from_decscusr(4);
-        let mut carry = Vec::new();
-        apply_decscusr(b"\x1b[0 q", &mut carry, &mut style);
-        assert_eq!(style, CursorStyle::default());
-        apply_decscusr(b"\x1b[42 q", &mut carry, &mut style);
-        assert_eq!(style, CursorStyle::default());
-    }
-
-    #[test]
-    fn decscusr_boundary_tail_not_swallowed() {
-        // A tail that can no longer become DECSCUSR is fed immediately.
-        let mut carry = Vec::new();
-        let mut style = CursorStyle::default();
-        let out = apply_decscusr(b"\x1b[4;2m", &mut carry, &mut style);
-        assert_eq!(&*out, b"\x1b[4;2m");
-        assert!(carry.is_empty());
-    }
 
     #[test]
     fn sync_passes_normal_output_through_borrowed() {

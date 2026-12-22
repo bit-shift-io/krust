@@ -58,7 +58,10 @@ fn wrap_flags_survive_a_resize_that_leaves_the_text_wrapping() {
     p.screen_mut().set_size(6, 4);
     assert!(p.screen().row_wrapped(0), "rows-only resize lost the wrap");
     p.screen_mut().set_size(6, 8);
-    assert!(!p.screen().row_wrapped(0), "row 0 no longer reaches the edge");
+    assert!(
+        !p.screen().row_wrapped(0),
+        "row 0 no longer reaches the edge"
+    );
 }
 
 #[test]
@@ -150,7 +153,10 @@ fn joined_emoji_and_skin_tones_stay_in_one_cell() {
 fn state_dumps_carry_scroll_region_origin_mode_and_charset() {
     let source = || run(10, 20, "top\x1b[3;8r\x1b[?6h\x1b[2;4Hmid\x1b(0");
     let fresh = Parser::new(10, 20, 0);
-    for dump in [source().screen().state_formatted(), source().screen().state_diff(fresh.screen())] {
+    for dump in [
+        source().screen().state_formatted(),
+        source().screen().state_diff(fresh.screen()),
+    ] {
         let mut a = source();
         let mut b = Parser::new(10, 20, 0);
         b.process(&dump);
@@ -182,10 +188,39 @@ fn state_diff_from_a_parser_with_a_region_paints_the_whole_screen() {
 #[test]
 fn random_input_and_resizes_do_not_panic() {
     const PARTS: &[&str] = &[
-        "a", "中", "👨\u{200d}", "👩", "\u{301}", " ", "\r", "\n", "\t", "\x08", "\x1b7", "\x1b8",
-        "\x1bD", "\x1bE", "\x1bM", "\x1bc", "\x1b(0", "\x0e", "\x0f", "\x1b[H", "\x1b[J", "\x1b[1J",
-        "\x1b[2J", "\x1b[K", "\x1b[1K", "\x1b[2K", "\x1b[?6h", "\x1b[?6l", "\x1b[?1047h",
-        "\x1b[?1047l", "\x1b[?1049h", "\x1b[?1049l", "\x1b[r",
+        "a",
+        "中",
+        "👨\u{200d}",
+        "👩",
+        "\u{301}",
+        " ",
+        "\r",
+        "\n",
+        "\t",
+        "\x08",
+        "\x1b7",
+        "\x1b8",
+        "\x1bD",
+        "\x1bE",
+        "\x1bM",
+        "\x1bc",
+        "\x1b(0",
+        "\x0e",
+        "\x0f",
+        "\x1b[H",
+        "\x1b[J",
+        "\x1b[1J",
+        "\x1b[2J",
+        "\x1b[K",
+        "\x1b[1K",
+        "\x1b[2K",
+        "\x1b[?6h",
+        "\x1b[?6l",
+        "\x1b[?1047h",
+        "\x1b[?1047l",
+        "\x1b[?1049h",
+        "\x1b[?1049l",
+        "\x1b[r",
     ];
     const FINALS: &[u8] = b"@ABCDEFGHLMPSTXIZab`dfr";
     let mut seed = 0x2545_f491_4f6c_dd1du64;
@@ -210,7 +245,10 @@ fn random_input_and_resizes_do_not_panic() {
         }
         let (rows, cols) = p.screen().size();
         for row in 0..rows {
-            let _ = (p.screen().cell(row, cols - 1), p.screen().line(i64::from(row)));
+            let _ = (
+                p.screen().cell(row, cols - 1),
+                p.screen().line(i64::from(row)),
+            );
         }
         let fresh = Parser::new(rows, cols, 0);
         let _ = p.screen().state_diff(fresh.screen());

@@ -20,6 +20,13 @@ pub struct Cell {
 }
 const _: () = assert!(std::mem::size_of::<Cell>() == 40);
 
+impl Default for Cell {
+    /// A blank cell.
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl PartialEq<Self> for Cell {
     fn eq(&self, other: &Self) -> bool {
         if self.len != other.len {

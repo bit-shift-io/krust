@@ -26,6 +26,6 @@ origin mode and character sets.
 
 Added API: `Screen::{line, line_of_id, scrollback_filled, cursor_report,
 set_hyperlink}`, `Line`, `Cell::{hyperlink, strikethrough}`,
-`Callbacks::{reset, dcs}`.
+`Callbacks::{reset, dcs}`, `Cell: Default`.
 
 Upstream's dev-dependencies are removed from `Cargo.toml`.

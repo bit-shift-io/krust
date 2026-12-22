@@ -174,9 +174,6 @@ let freeSlots = [];
     krust_gl_tex_sub_image_2d_alpha: (gl, target, level, x, y, w, h, format, type, p, len) => {
       getObject(gl).texSubImage2D(target, level, x, y, w, h, format, type, u8view(p, len));
     },
-    krust_gl_pixel_storei: (gl, pname, param) => {
-      getObject(gl).pixelStorei(pname, param);
-    },
     krust_gl_active_texture: (gl, unit) => {
       getObject(gl).activeTexture(unit);
     },
@@ -220,6 +217,15 @@ let freeSlots = [];
     },
     krust_gl_delete_texture: (gl, tex) => {
       getObject(gl).deleteTexture(getObject(tex));
+    },
+    krust_gl_delete_buffer: (gl, buf) => {
+      getObject(gl).deleteBuffer(getObject(buf));
+    },
+    krust_gl_delete_program: (gl, pr) => {
+      getObject(gl).deleteProgram(getObject(pr));
+    },
+    krust_gl_delete_shader: (gl, sh) => {
+      getObject(gl).deleteShader(getObject(sh));
     },
   };
 
