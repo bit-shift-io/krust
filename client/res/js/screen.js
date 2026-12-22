@@ -136,13 +136,20 @@ canvas.addEventListener('webglcontextrestored', () => {
     try { fit(); } catch (_) {}
 });
 
-// Full repaint when the tab comes back, rebuilding the renderer only if its
-// context was dropped meanwhile: a rebuild bakes the glyph atlas again.
+// Full repaint when the tab comes back. The renderer is rebuilt even if its
+// context looks healthy: after a long pause the screen has come back blank or
+// garbled without the context ever being reported lost. Do not make this
+// conditional.
 function repaintOnReturn() {
-    try {
-        if (webgl_context_lost() === 1) rebuild_webgl();
-    } catch (e) { reportRenderError(e); }
+    try { rebuild_webgl(); } catch (e) { reportRenderError(e); }
     try { repaint(); } catch (e) { reportRenderError(e); }
+    // Also force another repaint shortly after in case of timing issues
+    setTimeout(() => {
+        try { repaint(); } catch (e) { reportRenderError(e); }
+    }, 50);
+    setTimeout(() => {
+        try { repaint(); } catch (e) { reportRenderError(e); }
+    }, 150);
 }
 
 // Visual bell: a brief brightness flash when the app rings BEL (0x07)

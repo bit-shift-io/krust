@@ -473,15 +473,18 @@ test("2d: typing redraws only the row it changed", async () => {
   assert(fills > 0 && fills < 10, `fills: ${fills}`);
 });
 
-test("returning to the tab keeps a healthy renderer", async () => {
+// A canvas or glyph texture can come back from a long pause as garbage with
+// the context never reported lost, so nothing from before is trusted.
+test("returning to the tab rebuilds the renderer and redraws", async () => {
   await open("&r=gl");
   await sleep(300);
   await zero();
   const before = await calls("rebuild_webgl");
   await page(() => dispatchEvent(new Event("focus")));
-  await sleep(300);
-  equal([await calls("rebuild_webgl") - before, await counter("textures")], [0, 0], "rebuilds, textures");
-  assert(await counter("draws") > 0, "nothing was redrawn");
+  await sleep(400);
+  assert(await calls("rebuild_webgl") > before, "not rebuilt");
+  assert(await counter("textures") > 0, "glyphs not baked again");
+  assert(await counter("draws") >= 3, "no follow-up redraws");
 });
 
 test("a resize keeps the glyph atlas while cells keep their size", async () => {

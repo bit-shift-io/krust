@@ -112,8 +112,9 @@ Krust is a Rust terminal emulator with a two-crate workspace:
   canvas work is skipped. `document.hidden` and `document.visibilityState`
   disagree in the background tab, so the former is the one to test. Coming
   back (`visibilitychange`, `focus`, or an `IntersectionObserver` fire) calls
-  `repaintOnReturn()`, which `repaint()`s, rebuilding WebGL first only if its
-  context was lost. A `Reset`
+  `repaintOnReturn()`, which rebuilds WebGL and `repaint()`s, then again at
+  50 and 150 ms. The rebuild is unconditional on purpose: screens have come
+  back garbled with the context never reported lost. A `Reset`
   control frame calls `reset_terminal`, which replaces the whole `Core`;
   without that the replayed log lands on top of the old screen. Until `Live`
   the page throws away query replies, clipboard requests and bells: they are
