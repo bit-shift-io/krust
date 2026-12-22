@@ -49,7 +49,11 @@ fn main() {
         // Shrink the wasm binary with wasm-opt if available (20-40% smaller).
         // Silently skipped when wasm-opt is not on PATH.
         let _ = std::process::Command::new("wasm-opt")
-            .args(["-Oz", wasm_out.to_str().unwrap()])
+            .arg("-Oz")
+            .arg(&wasm_out)
+            // Without `-o` the optimised module is thrown away.
+            .arg("-o")
+            .arg(&wasm_out)
             .status();
     }
 }

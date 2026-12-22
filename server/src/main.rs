@@ -33,9 +33,13 @@ async fn main() {
         shell: session::default_shell(),
     };
 
-    let listener = tokio::net::TcpListener::bind(&config.bind_addr())
-        .await
-        .unwrap();
+    let listener = match tokio::net::TcpListener::bind(&config.bind_addr()).await {
+        Ok(listener) => listener,
+        Err(e) => {
+            eprintln!("krust: cannot listen on {}: {e}", config.bind_addr());
+            std::process::exit(1);
+        }
+    };
     println!("Web terminal listening on http://{}/", config.bind_addr());
     axum::serve(listener, app(state)).await.unwrap();
 }
