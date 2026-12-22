@@ -133,7 +133,19 @@ pub(crate) struct TerminalCallbacks {
     pub(crate) cwd: Option<String>,
     /// Last `OSC 133` prompt mark (`A`/`B`/`C`/`D`), not yet taken.
     pub(crate) prompt_mark: Option<u8>,
+    /// Pointer shape the app asked for with `OSC 22`, as a CSS cursor name.
+    pub(crate) pointer_shape: Option<&'static str>,
 }
+
+/// CSS cursor names an app may request. `default` is left out on purpose: it
+/// means "no request", so the page's own rules still apply.
+const POINTER_SHAPES: &[&str] = &[
+    "pointer", "text", "vertical-text", "crosshair", "move", "grab", "grabbing", "help", "wait",
+    "progress", "not-allowed", "no-drop", "cell", "context-menu", "alias", "copy", "none",
+    "col-resize", "row-resize", "n-resize", "s-resize", "e-resize", "w-resize", "ne-resize",
+    "nw-resize", "se-resize", "sw-resize", "ew-resize", "ns-resize", "nesw-resize",
+    "nwse-resize", "zoom-in", "zoom-out", "all-scroll",
+];
 
 impl TerminalCallbacks {
     /// Close the currently open link at `pos`, recording it if it covered any
@@ -201,6 +213,19 @@ impl vt100::Callbacks for TerminalCallbacks {
             if let Some(mark) = params.get(1).and_then(|p| p.first()) {
                 self.prompt_mark = Some(*mark);
             }
+            return;
+        }
+        if params.first() == Some(&b"22".as_slice()) {
+            // OSC 22 ; [=|>]name ST sets the pointer shape (kitty protocol).
+            let name = params.get(1).copied().unwrap_or_default();
+            let name = name
+                .strip_prefix(b"=")
+                .or_else(|| name.strip_prefix(b">"))
+                .unwrap_or(name);
+            self.pointer_shape = POINTER_SHAPES
+                .iter()
+                .copied()
+                .find(|shape| shape.as_bytes() == name);
             return;
         }
         if params.first() != Some(&b"8".as_slice()) {
@@ -616,6 +641,7 @@ impl TerminalState {
         } else if screen_before && !screen_after {
             // Exiting alternate screen: clear links from alt screen
             self.parser.callbacks_mut().clear_links();
+            self.parser.callbacks_mut().pointer_shape = None;
             if let Some(saved) = self.scroll.saved_normal_offset_for_alt.take() {
                 self.scroll.normal_offset = saved;
                 self.parser.screen_mut().set_scrollback(saved);
@@ -1167,9 +1193,17 @@ impl TerminalState {
         std::mem::take(&mut self.parser.callbacks_mut().bell_pending)
     }
 
-    /// The `OSC 8` hyperlink URI covering `(row, col)`, if any.
-    pub(crate) fn hyperlink_at(&self, row: u16, col: u16) -> Option<&str> {
+    /// The link covering `(row, col)`: an `OSC 8` hyperlink, else an address
+    /// written in the text.
+    pub(crate) fn link_at(&self, row: u16, col: u16) -> Option<String> {
         hyperlink_at(&self.parser.callbacks().links, row, col)
+            .map(str::to_string)
+            .or_else(|| crate::links::url_at(self.parser.screen(), row, col))
+    }
+
+    /// The pointer shape the app asked for, if any.
+    pub(crate) fn pointer_shape(&self) -> Option<&'static str> {
+        self.parser.callbacks().pointer_shape
     }
 
     /// Take the pending `OSC 52` clipboard payload (base64), clearing it.
@@ -1950,6 +1984,31 @@ mod link_tests {
         assert!(link_contains(&span, 3, 1));
         assert!(!link_contains(&span, 3, 2));
         assert!(!link_contains(&span, 4, 0));
+    }
+}
+
+#[cfg(test)]
+mod pointer_tests {
+    use super::{Parser, TerminalCallbacks};
+
+    fn shape_after(bytes: &[u8]) -> Option<&'static str> {
+        let mut p = Parser::new_with_callbacks(4, 20, 0, TerminalCallbacks::default());
+        p.process(bytes);
+        p.callbacks().pointer_shape
+    }
+
+    #[test]
+    fn osc22_records_a_known_shape() {
+        assert_eq!(shape_after(b"\x1b]22;pointer\x07"), Some("pointer"));
+        assert_eq!(shape_after(b"\x1b]22;=text\x1b\\"), Some("text"));
+    }
+
+    #[test]
+    fn osc22_default_empty_or_unknown_is_no_request() {
+        for reset in ["default", "", "url(x),auto", "<"] {
+            let bytes = format!("\x1b]22;pointer\x07\x1b]22;{reset}\x07");
+            assert_eq!(shape_after(bytes.as_bytes()), None, "{reset:?}");
+        }
     }
 }
 

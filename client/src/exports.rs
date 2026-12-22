@@ -843,7 +843,7 @@ pub extern "C" fn take_clipboard() -> *mut u8 {
     return_pair(ptr as *mut u8, len)
 }
 
-/// The `OSC 8` hyperlink URI covering a cell, or "" if none.
+/// The link covering a cell (`OSC 8` or a plain address), or "" if none.
 ///
 /// The page calls this on hover and on ctrl/cmd-click, using the same cell
 /// coordinates it gets from `handle_click`.
@@ -853,11 +853,24 @@ pub extern "C" fn hyperlink_at(row: i32, col: i32) -> *mut u8 {
         let state = cell.borrow();
         state
             .as_ref()
-            .and_then(|s| s.hyperlink_at(row.max(0) as u16, col.max(0) as u16))
+            .and_then(|s| s.link_at(row.max(0) as u16, col.max(0) as u16))
+            .unwrap_or_default()
+    });
+    let (ptr, len) = write_string_to_wasm(uri);
+    return_pair(ptr as *mut u8, len)
+}
+
+/// The CSS cursor name the app requested with `OSC 22`, or "" if none.
+#[no_mangle]
+pub extern "C" fn pointer_shape() -> *mut u8 {
+    let shape = TERM_STATE.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .and_then(|s| s.pointer_shape())
             .unwrap_or("")
             .to_string()
     });
-    let (ptr, len) = write_string_to_wasm(uri);
+    let (ptr, len) = write_string_to_wasm(shape);
     return_pair(ptr as *mut u8, len)
 }
 

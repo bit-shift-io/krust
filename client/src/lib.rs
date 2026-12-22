@@ -18,6 +18,7 @@ mod exports;
 mod ffi;
 mod graphics;
 mod input;
+mod links;
 mod measure;
 mod modes;
 mod mouse;

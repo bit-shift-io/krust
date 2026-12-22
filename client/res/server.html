@@ -55,6 +55,7 @@
                 scroll_offset, scrollback_len, is_alt_screen, grid_metrics, version,
                 mouse_event, mouse_tracking, application_cursor,
                 paste_bytes, focus_reporting, take_bell, hyperlink_at, take_clipboard,
+                pointer_shape,
                 take_cwd, take_prompt_mark,
                 free_memory, free_string, free_result, alloc, dealloc } = wasm.instance.exports;
 
@@ -140,6 +141,8 @@
                 requestAnimationFrame(() => {
                     renderScheduled = false;
                     try { repaintChecked(); } catch (e) { reportRenderError(e); }
+                    // Output can change what is under a still pointer.
+                    try { updateCursor(); } catch (_) {}
                 });
             }
         }
@@ -1208,25 +1211,44 @@
             selAnchor = cell;
         });
 
+        // Where the mouse last was over the terminal, so the pointer can follow
+        // Shift and the app's output while the mouse is still.
+        let lastPointer = null;
+
+        // First match wins: the shape the app asked for, a hand over a link,
+        // the arrow (or Shift's selection I-beam) while the app has the mouse,
+        // else the I-beam over glyphs only. The grid is centered and normally
+        // narrower than the window, so most of the surface is not terminal text
+        // at all: an I-beam over all of that reads as a broken page.
+        function cursorFor({ x, y, shift }) {
+            const shape = callStringExport(pointer_shape);
+            if (shape) return shape;
+            if (!pointInGrid(x, y)) return '';
+            const cell = cellFromPoint(x, y);
+            if (callStringExport(hyperlink_at, cell.row, cell.col)) return 'pointer';
+            if (mouse_tracking() === 1 && !shift) return '';
+            return cell_has_text(cell.row, cell.col) === 1 ? 'text' : '';
+        }
+
+        function updateCursor() {
+            if (lastPointer) canvas.style.cursor = cursorFor(lastPointer);
+        }
+
+        for (const type of ['keydown', 'keyup']) {
+            window.addEventListener(type, (e) => {
+                if (e.key !== 'Shift' || !lastPointer) return;
+                lastPointer.shift = type === 'keydown';
+                updateCursor();
+            }, true);
+        }
+
         window.addEventListener('mousemove', (e) => {
             // Hovering the session menu is not hovering the terminal; a drag
             // that wanders over it still is.
             if (mousePhase === 'idle' && sessionMenu.contains(e.target)) return;
             const cell = cellFromPoint(e.clientX, e.clientY);
-            // The text cursor belongs over glyphs only. The grid is centered
-            // and normally narrower than the window, so most of the surface is
-            // not terminal text at all (plus every blank and space-held cell):
-            // an I-beam over all of that reads as a broken page rather than as
-            // selectable text. Only an OSC 8 link under the open modifier takes
-            // the pointer back.
-            const modLink = isMac ? e.metaKey : e.ctrlKey;
-            if (modLink && callStringExport(hyperlink_at, cell.row, cell.col)) {
-                canvas.style.cursor = 'pointer';
-            } else if (pointInGrid(e.clientX, e.clientY) && cell_has_text(cell.row, cell.col) === 1) {
-                canvas.style.cursor = 'text';
-            } else {
-                canvas.style.cursor = '';
-            }
+            lastPointer = { x: e.clientX, y: e.clientY, shift: e.shiftKey };
+            updateCursor();
             if (mousePhase === 'capture') {
                 // Report motion only while a button is actually held; the
                 // protocol filter in wasm drops it if the app did not ask
