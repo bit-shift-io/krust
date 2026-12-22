@@ -1,5 +1,6 @@
 [workspace]
 members = ["server", "client"]
+exclude = ["vendor/vt100"]
 default-members = ["server"]
 resolver = "2"
 
@@ -15,3 +16,6 @@ tower-http = { version = "0.5", features = ["cors"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+# Carries our fixes; see vendor/vt100/KRUST.md.
+[patch.crates-io]
+vt100 = { path = "vendor/vt100" }
