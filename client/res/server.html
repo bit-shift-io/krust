@@ -210,7 +210,14 @@
                 ws.send(new TextEncoder().encode(focused ? '\x1b[I' : '\x1b[O'));
             }
         }
-        window.addEventListener('blur', () => sendFocusReport(false));
+        window.addEventListener('blur', () => {
+            sendFocusReport(false);
+            // The key up goes elsewhere.
+            if (lastPointer) {
+                lastPointer.shift = false;
+                updateCursor();
+            }
+        });
 
         // Visual bell: a brief brightness flash when the app rings BEL (0x07)
         // or sends the visual-bell escape. No audio by default — browsers
@@ -516,7 +523,14 @@
 
         fit();
         updateScrollbar();
-        window.addEventListener('resize', () => { fit(); sendResize(); updateScrollbar(); });
+        const refit = () => { fit(); sendResize(); updateScrollbar(); };
+        window.addEventListener('resize', refit);
+        // Moving to another monitor changes the pixel ratio without a resize.
+        function watchPixelRatio() {
+            matchMedia(`(resolution: ${window.devicePixelRatio}dppx)`)
+                .addEventListener('change', () => { refit(); watchPixelRatio(); }, { once: true });
+        }
+        watchPixelRatio();
         showStatus('krust terminal' + (rendererName ? ' (' + (rendererName === 'gl' ? 'GL' : '2D') + ')' : ''));
 
         // Route one inbound WebSocket payload. Control frames arrive as text;
@@ -602,6 +616,12 @@
             // end marker arrives so a render never lands mid-frame. If that
             // marker never comes, force-feed after 300 ms instead of freezing.
             if (sync_pending()) {
+                // A frame ended in this chunk, so what is held now is a new one
+                // with its own 300 ms.
+                if (new TextDecoder().decode(data).includes('\x1b[?2026l')) {
+                    clearTimeout(syncFlushTimer);
+                    syncFlushTimer = null;
+                }
                 if (syncFlushTimer === null) {
                     syncFlushTimer = setTimeout(() => {
                         syncFlushTimer = null;
@@ -671,78 +691,69 @@
                 }
                 return;
             }
+            if (scroll_offset() > 0) doScrollBottom();
+            dropSelection();
             if (ws && ws.readyState === 1) ws.send(bytes);
+        }
+
+        // Whether there may be a selection to clear (clearing redraws).
+        let selected = false;
+        function select(from, to) {
+            set_selection(from.row, from.col, to.row, to.col);
+            selected = true;
+            render();
+        }
+        // Also before starting a new one: the same start cell would otherwise
+        // extend the old selection from the text first picked there.
+        function dropSelection() {
+            if (selected) clear_selection();
+            selected = false;
         }
 
         connect();
 
         window.addEventListener('keydown', (e) => {
-            const modifier = isMac ? e.metaKey : e.ctrlKey;
+            // Composing (IME, dead keys, mobile keyboards): the text arrives
+            // through the textarea.
+            if (e.isComposing || e.keyCode === 229 || e.key === 'Dead') return;
+            // AltGr reports Ctrl+Alt on Windows; the character it typed is all
+            // that matters.
+            const altGraph = e.getModifierState('AltGraph');
+            const ctrl = e.ctrlKey && !altGraph;
+            const alt = e.altKey && !altGraph;
+            const command = isMac ? e.metaKey : ctrl;
+            const letter = e.key.toLowerCase();
 
-            if (e.key === 'PageUp' && !modifier && !e.altKey) {
-                e.preventDefault();
-                sendInput('\x1b[5~');
-                return;
-            }
-            if (e.key === 'PageDown' && !modifier && !e.altKey) {
-                e.preventDefault();
-                sendInput('\x1b[6~');
-                return;
-            }
+            // Paste is left to the browser: its `paste` event needs no
+            // clipboard permission and works over plain http.
+            if ((letter === 'v' && (ctrl || e.metaKey)) || (e.key === 'Insert' && e.shiftKey)) return;
 
-            if (e.key === 'Enter' && e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey) {
-                e.preventDefault();
-                sendInput('\x1b\r');
-                return;
-            }
-
-            if (e.key === 'Enter' && modifier && !e.shiftKey && !e.altKey) {
-                e.preventDefault();
-                sendInput('\x1b[13;5u');
-                return;
-            }
-
-            if (modifier && e.key.toLowerCase() === 'c' && !e.altKey) {
-                if (e.shiftKey) return;
+            if (command && letter === 'c' && !alt) {
                 const text = callStringExport(selected_text);
-                if (text) {
+                // With Shift it is always ours, or Firefox opens its inspector.
+                if (text || e.shiftKey) {
                     e.preventDefault();
                     copyToClipboard(text);
                     return;
                 }
             }
 
-            const isShiftInsert = e.shiftKey && e.key === 'Insert';
-            const isCtrlShiftV = modifier && e.shiftKey && e.key.toLowerCase() === 'v';
-            const isMacCmdV = isMac && e.metaKey && e.key.toLowerCase() === 'v';
-
-            if (isShiftInsert || isCtrlShiftV || isMacCmdV) {
+            if (command && e.shiftKey && letter === 'a') {
                 e.preventDefault();
-                {
-                    navigator.clipboard.readText().then(text => {
-                        if (text) {
-                            sendPaste(text);
-                        }
-                    }).catch(err => {
-                        console.warn("Clipboard read permission denied or unavailable", err);
-                    });
-                }
+                dropSelection();
+                select({ row: 0, col: 0 }, { row: gridRows - 1, col: gridCols - 1 });
                 return;
             }
 
-            if (modifier && e.shiftKey && e.key.toLowerCase() === 'a') {
+            if (isMac && e.metaKey && e.key === 'Enter' && !e.shiftKey && !alt) {
                 e.preventDefault();
-                set_selection(0, 0, gridRows - 1, gridCols - 1);
-                repaint();
+                sendInput('\x1b[13;5u');
                 return;
             }
 
-            if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v') {
-                return;
-            }
-
+            // Empty for the keys the browser keeps.
             const bytes = withString(e.key, (ptr, len) =>
-                callBytesExport(key_to_bytes, ptr, len, e.ctrlKey, e.altKey, e.shiftKey, e.metaKey));
+                callBytesExport(key_to_bytes, ptr, len, ctrl, alt, e.shiftKey, e.metaKey));
             if (bytes.length > 0) {
                 e.preventDefault();
                 sendInput(bytes);
@@ -968,17 +979,18 @@
             if (pressedLink && mouse_tracking() === 1) {
                 e.preventDefault();
                 mousePhase = 'link';
-                clear_selection();
+                dropSelection();
                 return;
             }
             if (mouse_tracking() === 1 && !forceNativeSelection(e)) {
                 e.preventDefault();
                 mousePhase = 'capture';
-                clear_selection(); // a click in the app dismisses any old highlight
+                dropSelection(); // a click in the app dismisses any old highlight
                 sendMouseEvent(MOUSE_PRESS, e.button, cell, e);
                 return;
             }
             if (e.button !== 0) return;
+            dropSelection();
             mousePhase = 'select';
             selDragging = true;
             selMoved = false;
@@ -1041,7 +1053,7 @@
             if (mousePhase === 'select') {
                 if (!selAnchor) return;
                 if (cell.row !== selAnchor.row || cell.col !== selAnchor.col) selMoved = true;
-                if (selMoved) { set_selection(selAnchor.row, selAnchor.col, cell.row, cell.col); repaint(); }
+                if (selMoved) select(selAnchor, cell);
                 return;
             }
             // Hover: reported only when the app enabled any-motion tracking
@@ -1070,14 +1082,13 @@
             selDragging = false;
             mousePhase = 'idle';
             if (!selMoved) {
-                clear_selection();
+                dropSelection();
                 selAnchor = null;
                 return;
             }
             selMoved = false;
             const end = cellFromPoint(e.clientX, e.clientY);
-            set_selection(selAnchor.row, selAnchor.col, end.row, end.col);
-            repaint();
+            select(selAnchor, end);
             selAnchor = null;
             const text = callStringExport(selected_text);
             copyToClipboard(text);
@@ -1095,9 +1106,15 @@
             e.preventDefault();
             // Middle press/release already went to the app as mouse reports.
             if (mouse_tracking() === 1) return;
-            navigator.clipboard.readText().then((t) => {
-                if (t) sendPaste(t);
-            }).catch(() => {});
+            // Reading the clipboard is https/localhost only, and may be refused.
+            if (!navigator.clipboard?.readText) {
+                showStatus('paste here needs https or localhost - use Ctrl+Shift+V');
+                return;
+            }
+            navigator.clipboard.readText().then(sendPaste).catch((err) => {
+                console.warn('krust: clipboard read rejected', err);
+                showStatus('paste failed - use Ctrl+Shift+V');
+            });
         });
 
         let touchSel = null;
@@ -1107,6 +1124,7 @@
             const t = e.touches[0];
             touchTimer = setTimeout(() => {
                 touchTimer = null;
+                dropSelection();
                 touchSel = cellFromPoint(t.clientX, t.clientY);
                 if (navigator.vibrate) navigator.vibrate(20);
             }, 450);
@@ -1117,8 +1135,7 @@
             e.preventDefault();
             const t = e.touches[0];
             const cur = cellFromPoint(t.clientX, t.clientY);
-            set_selection(touchSel.row, touchSel.col, cur.row, cur.col);
-            repaint();
+            select(touchSel, cur);
         }, { passive: false });
 
         window.addEventListener('touchend', (e) => {
@@ -1154,6 +1171,7 @@
         }
 
         window.addEventListener('wheel', (e) => {
+            if (e.ctrlKey) return; // zoom (or a pinch) is the browser's
             e.preventDefault();
             wheelAccDetents += wheelDetents(e);
             const limit = WHEEL_MAX_REPORTS;

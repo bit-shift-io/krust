@@ -543,9 +543,9 @@ for (
       page(() => {
         const clipboardData = new DataTransfer();
         clipboardData.setData("text", "pasted");
-        document.activeElement!.dispatchEvent(
-          new ClipboardEvent("paste", { bubbles: true, cancelable: true, clipboardData }),
-        );
+        // Firefox ignores `clipboardData` here and takes `data`.
+        const init = { bubbles: true, cancelable: true, clipboardData, data: "pasted", dataType: "text/plain" };
+        document.activeElement!.dispatchEvent(new ClipboardEvent("paste", init));
       })],
   ] as const
 ) {
