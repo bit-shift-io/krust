@@ -14,7 +14,8 @@
         #scrollbar-thumb { position: absolute; left: 1px; right: 1px; border-radius: 4px; background: rgba(255,255,255,0.4); }
         canvas.bell { animation: bell-flash 0.15s ease-out; }
         @keyframes bell-flash { from { filter: brightness(2.2); } to { filter: brightness(1); } }
-        #session-menu { position: fixed; top: 8px; right: 16px; z-index: 11; font: 12px monospace; color: #f0f0f0; text-align: right; }
+        #session-menu { position: fixed; top: 8px; right: 16px; z-index: 11; font: 12px monospace; color: #f0f0f0; text-align: right; pointer-events: none; }
+        #session-menu button, #session-panel { pointer-events: auto; }
         #session-menu button { width: 32px; height: 28px; padding: 0; font: 16px monospace; color: inherit; background: rgba(0,0,0,0.5); border: 1px solid rgba(255,255,255,0.2); border-radius: 4px; cursor: pointer; }
         #session-panel { margin-top: 4px; width: max-content; min-width: 220px; max-width: min(420px, calc(100vw - 32px)); max-height: 70vh; overflow-y: auto; overscroll-behavior: contain; text-align: left; background: #1e1e1e; border: 1px solid rgba(255,255,255,0.2); border-radius: 4px; }
         #session-panel[hidden] { display: none; }
@@ -1015,34 +1016,57 @@
             return Math.floor(secs / 86400) + 'd';
         }
 
+        // Rows are kept and updated in place: replacing them on each poll would
+        // swallow a click whose press and release straddle it, and drop focus.
+        const sessionRows = new Map();
+
         function sessionRow(session) {
-            const row = document.createElement('a');
-            row.href = '?s=' + encodeURIComponent(session.id) + (clipboardOptIn ? '' : '&clipboard=0');
-            if (session.id === sid) row.className = 'current';
-            for (const [name, text] of [['title', session.title], ['code', session.id], ['age', formatAge(session.idle_secs)]]) {
-                const span = document.createElement('span');
-                span.className = name;
-                // Titles come from whatever runs in the PTY: text, never HTML.
-                span.textContent = text;
-                row.append(span);
+            let row = sessionRows.get(session.id);
+            if (!row) {
+                row = document.createElement('a');
+                row.href = '?s=' + encodeURIComponent(session.id) + (clipboardOptIn ? '' : '&clipboard=0');
+                if (session.id === sid) row.className = 'current';
+                for (const name of ['title', 'code', 'age']) {
+                    const span = document.createElement('span');
+                    span.className = name;
+                    row.append(span);
+                }
+                sessionRows.set(session.id, row);
             }
+            [session.title, session.id, formatAge(session.idle_secs)].forEach((text, i) => {
+                // Titles come from whatever runs in the PTY: text, never HTML.
+                if (row.children[i].textContent !== text) row.children[i].textContent = text;
+            });
             return row;
+        }
+
+        // Put `rows` in the panel, touching only the ones that are out of place.
+        function showRows(rows) {
+            const focused = document.activeElement;
+            rows.forEach((row, i) => {
+                if (sessionPanel.children[i] !== row) sessionPanel.insertBefore(row, sessionPanel.children[i] || null);
+            });
+            while (sessionPanel.children.length > rows.length) sessionPanel.lastChild.remove();
+            // Moving a row blurs it.
+            if (document.activeElement !== focused && sessionPanel.contains(focused)) focused.focus();
         }
 
         async function refreshSessions() {
             const poll = sessionPoll;
-            let rows;
+            let list = null;
             try {
                 const response = await fetch('/sessions', { cache: 'no-store' });
                 if (!response.ok) throw new Error(response.status);
-                rows = (await response.json()).map(sessionRow);
-            } catch (_) {
+                list = await response.json();
+            } catch (_) {}
+            if (poll !== sessionPoll) return;
+            if (list) {
+                showRows(list.map(sessionRow));
+            } else {
                 const message = document.createElement('p');
                 message.textContent = "can't reach server";
-                rows = [message];
+                showRows([message]);
             }
-            if (poll !== sessionPoll) return;
-            sessionPanel.replaceChildren(...rows);
             sessionTimer = setTimeout(refreshSessions, 2000);
         }
 
@@ -1052,6 +1076,7 @@
             sessionPanel.hidden = !open;
             sessionButton.setAttribute('aria-expanded', String(open));
             sessionPanel.replaceChildren();
+            sessionRows.clear();
             if (open) refreshSessions();
         }
 
