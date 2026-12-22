@@ -14,12 +14,26 @@
         #scrollbar-thumb { position: absolute; left: 1px; right: 1px; border-radius: 4px; background: rgba(255,255,255,0.4); }
         canvas.bell { animation: bell-flash 0.15s ease-out; }
         @keyframes bell-flash { from { filter: brightness(2.2); } to { filter: brightness(1); } }
+        #session-menu { position: fixed; top: 8px; right: 16px; z-index: 11; font: 12px monospace; color: #f0f0f0; text-align: right; }
+        #session-menu button { width: 32px; height: 28px; padding: 0; font: 16px monospace; color: inherit; background: rgba(0,0,0,0.5); border: 1px solid rgba(255,255,255,0.2); border-radius: 4px; cursor: pointer; }
+        #session-panel { margin-top: 4px; width: max-content; min-width: 220px; max-width: min(420px, calc(100vw - 32px)); max-height: 70vh; overflow-y: auto; overscroll-behavior: contain; text-align: left; background: #1e1e1e; border: 1px solid rgba(255,255,255,0.2); border-radius: 4px; }
+        #session-panel[hidden] { display: none; }
+        #session-panel a, #session-panel p { display: flex; gap: 12px; margin: 0; padding: 6px 10px; color: inherit; text-decoration: none; white-space: nowrap; }
+        #session-panel a:hover { background: rgba(255,255,255,0.1); }
+        #session-panel a.current { background: rgba(255,255,255,0.18); }
+        #session-panel .title { flex: 1; overflow: hidden; text-overflow: ellipsis; }
+        #session-panel .code, #session-panel .age { opacity: 0.6; }
+        body.has-menu #status { right: 56px; }
     </style>
 </head>
 <body>
     <canvas id="terminal-canvas"></canvas>
     <div id="scrollbar" class="hidden"><div id="scrollbar-thumb"></div></div>
     <div id="status">connecting...</div>
+    <div id="session-menu">
+        <button type="button" aria-label="Terminals" aria-expanded="false">&#9776;</button>
+        <div id="session-panel" hidden></div>
+    </div>
     <script src="/krust_runtime.js"></script>
     <script type="module">
         // Load raw WASM module directly via WebAssembly JS API. The import
@@ -983,6 +997,96 @@
             sendPaste(text);
         });
 
+        // --- Session menu ------------------------------------------------------
+        // Lists the server's running terminals. It only polls while open, and
+        // keeps its own events away from the terminal's window listeners.
+        const sessionMenu = document.getElementById('session-menu');
+        const sessionButton = sessionMenu.querySelector('button');
+        const sessionPanel = document.getElementById('session-panel');
+        let sessionTimer = null;
+        // Bumped on open and close so a late response is ignored.
+        let sessionPoll = 0;
+
+        function formatAge(secs) {
+            if (secs < 5) return 'now';
+            if (secs < 60) return secs + 's';
+            if (secs < 3600) return Math.floor(secs / 60) + 'm';
+            if (secs < 86400) return Math.floor(secs / 3600) + 'h';
+            return Math.floor(secs / 86400) + 'd';
+        }
+
+        function sessionRow(session) {
+            const row = document.createElement('a');
+            row.href = '?s=' + encodeURIComponent(session.id) + (clipboardOptIn ? '' : '&clipboard=0');
+            if (session.id === sid) row.className = 'current';
+            for (const [name, text] of [['title', session.title], ['code', session.id], ['age', formatAge(session.idle_secs)]]) {
+                const span = document.createElement('span');
+                span.className = name;
+                // Titles come from whatever runs in the PTY: text, never HTML.
+                span.textContent = text;
+                row.append(span);
+            }
+            return row;
+        }
+
+        async function refreshSessions() {
+            const poll = sessionPoll;
+            let rows;
+            try {
+                const response = await fetch('/sessions', { cache: 'no-store' });
+                if (!response.ok) throw new Error(response.status);
+                rows = (await response.json()).map(sessionRow);
+            } catch (_) {
+                const message = document.createElement('p');
+                message.textContent = "can't reach server";
+                rows = [message];
+            }
+            if (poll !== sessionPoll) return;
+            sessionPanel.replaceChildren(...rows);
+            sessionTimer = setTimeout(refreshSessions, 2000);
+        }
+
+        function setSessionMenu(open) {
+            sessionPoll++;
+            clearTimeout(sessionTimer);
+            sessionPanel.hidden = !open;
+            sessionButton.setAttribute('aria-expanded', String(open));
+            sessionPanel.replaceChildren();
+            if (open) refreshSessions();
+        }
+
+        if (window.parent !== window) {
+            // An embedding page (Grit) has its own terminal tabs.
+            sessionMenu.remove();
+        } else {
+            document.body.classList.add('has-menu');
+            for (const type of ['mousedown', 'auxclick', 'contextmenu', 'wheel', 'touchstart']) {
+                sessionMenu.addEventListener(type, (e) => e.stopPropagation(), { passive: true });
+            }
+            // Keeps focus, and so typing, on the terminal.
+            sessionButton.addEventListener('mousedown', (e) => e.preventDefault());
+            sessionButton.addEventListener('click', () => {
+                setSessionMenu(sessionPanel.hidden);
+                sessionButton.blur();
+            });
+            window.addEventListener('keydown', (e) => {
+                if (sessionPanel.hidden) return;
+                e.stopImmediatePropagation();
+                if (e.key === 'Escape') {
+                    e.preventDefault();
+                    setSessionMenu(false);
+                }
+            }, true);
+            window.addEventListener('paste', (e) => {
+                if (sessionPanel.hidden) return;
+                e.preventDefault();
+                e.stopImmediatePropagation();
+            }, true);
+            window.addEventListener('mousedown', (e) => {
+                if (!sessionPanel.hidden && !sessionMenu.contains(e.target)) setSessionMenu(false);
+            }, true);
+        }
+
         // --- Mouse reporting --------------------------------------------------
         // Whether the pointer belongs to the application is decided by the
         // xterm mouse modes the app enabled (9 / 1000 / 1002 / 1003) — state
@@ -1077,6 +1181,9 @@
         });
 
         window.addEventListener('mousemove', (e) => {
+            // Hovering the session menu is not hovering the terminal; a drag
+            // that wanders over it still is.
+            if (mousePhase === 'idle' && sessionMenu.contains(e.target)) return;
             const cell = cellFromPoint(e.clientX, e.clientY);
             // The text cursor belongs over glyphs only. The grid is centered
             // and normally narrower than the window, so most of the surface is

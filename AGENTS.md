@@ -26,6 +26,7 @@ Krust is a Rust terminal emulator with a two-crate workspace:
 | `server/src/main.rs` | Axum router + CORS layer, tests |
 | `server/src/session.rs` | PTY session management (spawn, scrollback history, broadcast fan-out) |
 | `server/src/handlers.rs` | HTTP/WS handler layer; embeds the client HTML, runtime JS, and WASM |
+| `server/src/info.rs` | Session name/list types for the session menu (title and folder from OSC, loopback `Host` check) |
 | `server/src/replay.rs` | Builds the mirrored-screen ANSI image used on resets (`replay_image`) |
 | `client/src/lib.rs` | WASM terminal: VT100 parser, Canvas 2D renderer, input mapping, selection, tests |
 | `client/src/ffi.rs` | Raw `extern "C"` imports from the `krust` JS module + safe wrappers |
@@ -179,9 +180,11 @@ Krust is a Rust terminal emulator with a two-crate workspace:
 - **Tests:** Unit tests live alongside code in `#[cfg(test)] mod tests`.
   Server tests use `tower::util::ServiceExt` for one-shot HTTP requests.
 - **CORS:** `tower-http::cors::CorsLayer::permissive()` is enabled on all
-  routes. The krust server serves cross-origin requests from the Grit
-  web UI (running on `localhost:5000`). Kept deliberately: hand-rolling
-  this saves exactly one crate and risks preflight correctness.
+  routes except `/sessions`, which is added after the layer so other
+  websites cannot read the list of running terminals. The krust server
+  serves cross-origin requests from the Grit web UI (running on
+  `localhost:5000`). Kept deliberately: hand-rolling this saves exactly one
+  crate and risks preflight correctness.
 - **Build:** `server/build.rs` runs `cargo build --release --target wasm32-unknown-unknown`
   into `target/wasm/` (alongside the main workspace target) when stale,
   so a plain `cargo build`/`cargo run` suffices (skip with
