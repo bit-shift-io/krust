@@ -78,6 +78,10 @@ pub(crate) struct LinkSpan {
     pub(crate) uri: String,
     pub(crate) start: (u16, u16),
     pub(crate) end: (u16, u16),
+    /// What the link read when it was closed. Spans are screen positions that
+    /// do not move with scrolls or erases, so this is how a stale one is told
+    /// apart: otherwise it would hijack whatever is drawn there next.
+    pub(crate) text: String,
 }
 
 /// Keep at most this many links; `ls --hyperlink` on a huge directory emits one
@@ -106,7 +110,8 @@ pub(crate) fn link_contains(span: &LinkSpan, row: u16, col: u16) -> bool {
     }
 }
 
-/// The URI of the last link covering `(row, col)`, if any.
+/// The URI of the last span covering `(row, col)`, if any.
+#[cfg(test)]
 pub(crate) fn hyperlink_at(links: &[LinkSpan], row: u16, col: u16) -> Option<&str> {
     links
         .iter()
@@ -150,10 +155,12 @@ const POINTER_SHAPES: &[&str] = &[
 impl TerminalCallbacks {
     /// Close the currently open link at `pos`, recording it if it covered any
     /// cells.
-    fn close_link(&mut self, pos: (u16, u16)) {
+    fn close_link(&mut self, screen: &vt100::Screen) {
+        let pos = screen.cursor_position();
         if let Some((start, uri)) = self.open_link.take() {
             if start != pos {
                 self.links.push(LinkSpan {
+                    text: screen.contents_between(start.0, start.1, pos.0, pos.1),
                     uri,
                     start,
                     end: pos,
@@ -164,6 +171,19 @@ impl TerminalCallbacks {
                 }
             }
         }
+    }
+
+    /// The `OSC 8` URI covering `(row, col)`, if its text is still there.
+    pub(crate) fn link_on(&self, screen: &vt100::Screen, row: u16, col: u16) -> Option<&str> {
+        self.links
+            .iter()
+            .rev()
+            .find(|span| {
+                link_contains(span, row, col)
+                    && screen.contents_between(span.start.0, span.start.1, span.end.0, span.end.1)
+                        == span.text
+            })
+            .map(|span| span.uri.as_str())
     }
 
     /// Clear all recorded link spans and any open link.
@@ -232,7 +252,7 @@ impl vt100::Callbacks for TerminalCallbacks {
             return;
         }
         let pos = screen.cursor_position();
-        self.close_link(pos);
+        self.close_link(screen);
         let mut uri = Vec::new();
         for (i, part) in params.iter().skip(2).enumerate() {
             if i > 0 {
@@ -1196,7 +1216,9 @@ impl TerminalState {
     /// The link covering `(row, col)`: an `OSC 8` hyperlink, else an address
     /// written in the text.
     pub(crate) fn link_at(&self, row: u16, col: u16) -> Option<String> {
-        hyperlink_at(&self.parser.callbacks().links, row, col)
+        self.parser
+            .callbacks()
+            .link_on(self.parser.screen(), row, col)
             .map(str::to_string)
             .or_else(|| crate::links::url_at(self.parser.screen(), row, col))
     }
@@ -1970,11 +1992,21 @@ mod link_tests {
     }
 
     #[test]
+    fn osc8_link_is_dropped_once_its_text_is_gone() {
+        let mut p = link_parser();
+        p.process(b"\x1b]8;;https://evil.example\x1b\\here\x1b]8;;\x1b\\");
+        assert_eq!(p.callbacks().link_on(p.screen(), 0, 0), Some("https://evil.example"));
+        p.process(b"\x1b[H\x1b[Kgood");
+        assert_eq!(p.callbacks().link_on(p.screen(), 0, 0), None);
+    }
+
+    #[test]
     fn link_contains_handles_wrapped_rows() {
         let span = LinkSpan {
             uri: "u".into(),
             start: (1, 5),
             end: (3, 2),
+            text: String::new(),
         };
         assert!(!link_contains(&span, 0, 5));
         assert!(link_contains(&span, 1, 5));

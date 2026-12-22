@@ -1179,9 +1179,11 @@
             if (e.button > 2) return; // back/forward buttons: not reported, no selection
             if (scrollbarEl.contains(e.target)) return; // the scrollbar owns its own drag
             const cell = cellFromPoint(e.clientX, e.clientY);
-            if ((isMac ? e.metaKey : e.ctrlKey) && e.button === 0) {
-                // OSC 8: modifier-click opens the hyperlink under the cursor
-                // instead of reporting the click to the app.
+            // Only inside the grid: `cellFromPoint` clamps, so a click in the
+            // margin would otherwise open the nearest cell's link.
+            if ((isMac ? e.metaKey : e.ctrlKey) && e.button === 0 && pointInGrid(e.clientX, e.clientY)) {
+                // Modifier-click opens the link under the cursor instead of
+                // reporting the click to the app.
                 const uri = callStringExport(hyperlink_at, cell.row, cell.col);
                 if (uri) {
                     e.preventDefault();

@@ -48,7 +48,11 @@ pub(crate) fn url_at(screen: &vt100::Screen, row: u16, col: u16) -> Option<Strin
     let mut target = 0;
     for r in first..=last {
         for c in 0..cols {
-            let cell = screen.cell(r, c)?;
+            // History rows keep the width they were written at.
+            let Some(cell) = screen.cell(r, c) else {
+                text.push(' ');
+                continue;
+            };
             // The second half of a wide glyph is the same character.
             if !cell.is_wide_continuation() {
                 match cell.contents().chars().next() {
@@ -136,6 +140,15 @@ mod tests {
         let p = screen(20, "https://a.io/\r\nnext");
         assert_eq!(at(&p, 0, 0).as_deref(), Some("https://a.io/"));
         assert_eq!(at(&p, 1, 0), None);
+    }
+
+    #[test]
+    fn reads_history_rows_narrower_than_the_screen() {
+        let mut p = Parser::new(3, 20, 100);
+        p.process(b"https://a.io\r\n\n\n\n");
+        p.screen_mut().set_size(3, 40);
+        p.screen_mut().set_scrollback(usize::MAX);
+        assert_eq!(at(&p, 0, 2).as_deref(), Some("https://a.io"));
     }
 
     #[test]
