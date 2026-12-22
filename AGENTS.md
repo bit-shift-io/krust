@@ -29,6 +29,10 @@ Krust is a Rust terminal emulator with a two-crate workspace:
 | `server/src/info.rs` | Session name/list types for the session menu (title and folder from OSC, loopback `Host` check) |
 | `server/src/replay.rs` | Builds the mirrored-screen ANSI image used on resets (`replay_image`) |
 | `client/src/lib.rs` | WASM terminal: VT100 parser, Canvas 2D renderer, input mapping, selection, tests |
+| `client/src/core.rs` | The terminal without a DOM: parser, sync gate, scrollback view, selection |
+| `client/src/callbacks.rs` | Parser callbacks: OSC, links, modes and query replies |
+| `client/src/frame.rs` | The visible cells and how each is styled, shared by both renderers |
+| `vendor/vt100/` | Patched `vt100` 0.16.2; changes listed in `KRUST.md` |
 | `client/src/links.rs` | Finds plain-text `http(s)://` addresses under a cell |
 | `client/src/ffi.rs` | Raw `extern "C"` imports from the `krust` JS module + safe wrappers |
 | `client/res/krust_runtime.js` | Browser-side FFI runtime (`window.KRUST_RUNTIME`); embedded into the server binary (`include_str!` in `handlers.rs`) |
@@ -82,14 +86,12 @@ Krust is a Rust terminal emulator with a two-crate workspace:
   string. Keep new entry points calling `install_panic_hook`, and keep real
   error text in `unwrap_or_else`/`expect` messages.
 - **Glyph atlas:** no font is embedded and no font crate is linked. The
-  WebGL2 atlas is baked with the browser's own Canvas 2D `fillText` via the
-  shared FFI: fixed Unicode ranges at init plus a dynamic region for
-  arbitrary codepoints (CJK/emoji), rasterized on demand and LRU-evicted
-  (`GlyphAtlas::ensure_glyphs`, `gl.texSubImage2D`). `WebGL2Renderer::render`
-  is `&mut self` so it can bake newly seen glyphs before drawing. `▣`
-  (`graphics.rs`) and braille (`renderer.rs`) are synthesized, not
-  font-rendered.
-- **Grid geometry is device-pixel-exact.** `measure::finish_cell_dims` rounds the
+  WebGL2 atlas is RGBA (colour emoji) and baked with the browser's own Canvas
+  2D `fillText`: fixed Unicode ranges in regular style at init, plus
+  least-recently-used pools for everything else (bold, italic, grapheme
+  clusters, wide characters), rasterized on demand (`renderer.rs`). Block and
+  box characters (`graphics.rs`) and braille are synthesized.
+- **Grid geometry is device-pixel-exact.** `measure::Layout::fit` rounds the
   measured CSS cell to whole device pixels (`device_pitch = ceil(css * dpr)`) and
   the CSS pitch is derived back as `device_pitch / dpr`, so browser zoom
   produces slightly fractional CSS cell sizes on purpose — never re-round those,
@@ -111,31 +113,28 @@ Krust is a Rust terminal emulator with a two-crate workspace:
   back — `visibilitychange`, `focus`, or an `IntersectionObserver` fire — calls
   `repaintOnReturn()`, which rebuilds WebGL if the context was lost and then
   `repaint()`s. A `"Reset"` control frame calls `reset_terminal`, which
-  rebuilds the `vt100` `Parser` and clears scroll/selection/prev-screen state
-  before marking the whole grid dirty; without dropping the parser first the
-  retained log lands on top of the old screen. Keep `handleIncoming` and
+  replaces the whole `Core`; without that the replayed log lands on top of the
+  old screen. Keep `handleIncoming` and
   `handleWsData` at the shared init scope, not nested in the socket closure:
   the `wsQueue` flush needs them before the socket exists.
 - **Cursor visibility, styles, and synchronized output.** Both renderers take
-  the cursor through `cursor_draw_pos` (`state.rs`), which returns `None`
-  while DECTCEM (`CSI ? 25 l`) hides it — TUIs bracket every frame with
-  `?25l`/`?25h`, so ignoring the mode paints the cursor wherever a chunk-split
-  frame stopped (the marching-block flicker). DECSCUSR (`CSI Ps SP q`) is not
-  modeled by `vt100`; `apply_decscusr` (`cursor.rs`) scans it out of the stream
-  (partial-sequence carry included) into a `CursorStyle`, rendered as a
-  full-cell swap (block) or a `strip_rect` strip in the cell's own fg color
-  (underline/bar), with the blink phase toggled by `blink_tick()`. `?2026`
-  synchronized frames are withheld by `SyncGate` so a render never lands
-  mid-frame; the page arms a 300 ms stall timer whenever `sync_pending()`
-  returns 1 and calls `flush_sync()` from it. Keep that backstop — a lost end
-  marker otherwise freezes the screen.
+  the cursor from `Core::painted_cursor`, which returns nothing while DECTCEM
+  (`CSI ? 25 l`) hides it: TUIs bracket every frame with `?25l`/`?25h`, so
+  ignoring the mode paints the cursor wherever a chunk-split frame stopped.
+  DECSCUSR (`CSI Ps SP q`) arrives through the parser callbacks and is drawn as
+  a full-cell swap (block) or a strip in the cell's fg color (underline/bar),
+  with the blink phase toggled by `blink_tick()`. `?2026` synchronized frames
+  are withheld by `SyncGate` so a render never lands mid-frame; the page arms a
+  300 ms stall timer whenever `sync_pending()` returns 1 and calls
+  `flush_sync()` from it. Keep that backstop — a lost end marker otherwise
+  freezes the screen.
 - **Scrollbar:** shown only when there is real scrollback and the parser is not
   on the alternate screen (`scrollable = max > 0 && !is_alt_screen()`), and it
   is display-gated with `pointer-events: none` so it never eats clicks. Note
   `vt100` builds the alternate grid with `Grid::new(size, 0)`, so alt-mode
   `scrollback_len()` is already 0 — the `is_alt_screen()` check is a readable
   guard on that invariant, not the thing that makes hiding work.
-- **Terminal capability replies:** `query_replies` must answer what a shell
+- **Terminal capability replies:** the callbacks must answer what a shell
   probes at startup or the PTY appears dead. It covers DA1/DA2/CPR/OSC-11 plus
   XTVERSION (`CSI > 0 q`), TERM (`DCS > | … ST`), and XTGETTCAP
   (`DCS + q … ST`, answered as `DCS 0 + r … ST`). `TERM_NAME`/`TERM_VERSION`
@@ -272,14 +271,15 @@ the `krust` FFI registry.
 | Function | Purpose |
 |---|---|
 | `init(canvas_id_ptr, canvas_id_len)` | Initialize terminal, return JSON config (boxed pair) |
-| `process_bytes(bytes_ptr, bytes_len)` | Feed PTY output, render, return JSON summary (boxed pair) |
-| `query_replies(bytes_ptr, bytes_len)` | Detect DA1/DA2/CPR/OSC-11 queries, return reply bytes (boxed pair) |
-| `rebuild_webgl()` | Recreate WebGL2 renderer after `webglcontextrestored` (i32 result) |
-| `repaint()` | Force redraw from current parser state |
-| `blink_tick()` | Advance the DECSCUSR blink phase; `1` when it flipped (i32) |
+| `process_bytes(bytes_ptr, bytes_len)` | Feed PTY output to the parser; draws nothing (i32) |
+| `take_replies()` | Query replies produced while parsing (boxed pair) |
+| `take_title()` | Latest `OSC 0`/`2` title not yet taken, else "" (boxed pair) |
+| `render()` / `repaint()` | Draw the current view |
+| `rebuild_webgl()` | Free and recreate the WebGL2 renderer (i32 result) |
+| `blink_tick()` | Advance the blink phase; `1` when the screen should change (i32) |
 | `sync_pending()` | `1` while the `?2026` sync gate withholds bytes (i32) |
 | `flush_sync()` | Force-feed the gate's held bytes (stall-timer backstop) |
-| `handle_resize(w, h)` | Update canvas dimensions, notify server |
+| `handle_resize(w, h)` | Refit the canvas (CSS px) at the current device pixel ratio and draw |
 | `key_to_bytes(key_ptr, key_len, ctrl, alt, shift, meta)` | Map keyboard event to PTY bytes (boxed pair) |
 | `set_selection(start_row, start_col, end_row, end_col)` | Set selection range |
 | `selected_text()` | Extract selected text (boxed pair) |
@@ -288,7 +288,7 @@ the `krust` FFI registry.
 | `hyperlink_at(row, col)` | Link under a cell: `OSC 8`, else a plain address (boxed pair) |
 | `pointer_shape()` | CSS cursor name requested by `OSC 22`, or "" (boxed pair) |
 | `cell_has_text(row, col)` | `1` when the cell holds a glyph (i32) |
-| `scroll_to*`, `scroll_offset`, `scrollback_len`, `selection_mode` | Scrollback/selection introspection |
+| `scroll_to*`, `scroll_offset`, `scrollback_len` | Scrollback introspection |
 | `is_alt_screen()` | `1` while the parser owns the alternate screen (alt buffer) |
 | `grid_metrics()` | Grid origin, cell box (`cw`/`ch`), and row/col counts as JSON (boxed pair) |
 | `version()` | Module version string (boxed pair) |
