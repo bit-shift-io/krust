@@ -10,6 +10,7 @@
 
 mod config;
 mod handlers;
+mod info;
 mod replay;
 mod session;
 

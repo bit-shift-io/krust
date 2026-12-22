@@ -10,9 +10,12 @@ use std::{
     collections::HashMap,
     io::{Read, Write},
     sync::{Arc, Mutex as StdMutex, atomic::Ordering},
+    time::Instant,
 };
 use tokio::sync::{broadcast, Mutex, RwLock};
 use vt100::Parser;
+
+use crate::info::SessionInfo;
 
 /// The mirror parser plus the absolute stream offset it has consumed.
 ///
@@ -23,8 +26,10 @@ use vt100::Parser;
 /// already covers — without that, bytes appended between the two lock
 /// acquisitions would be re-applied to the client twice.
 pub(crate) struct Mirror {
-    pub(crate) parser: Parser,
+    pub(crate) parser: Parser<SessionInfo>,
     pub(crate) upto: StreamOffset,
+    /// When the PTY last printed anything (spawn time until it does).
+    pub(crate) last_output: Instant,
 }
 
 pub(crate) type MirrorArc = std::sync::Arc<std::sync::Mutex<Mirror>>;
@@ -293,8 +298,9 @@ let history_clone = history.clone();
 // The mirror starts at the openpty default; the client's first Resize
 // message re-sizes both the PTY and, via the resize channel, the mirror.
 let mirror: MirrorArc = StdMutex::new(Mirror {
-    parser: Parser::new(24, 80, 0),
+    parser: Parser::new_with_callbacks(24, 80, 0, SessionInfo::default()),
     upto: 0,
+    last_output: Instant::now(),
 })
 .into();
 let mirror_clone = mirror.clone();
@@ -339,6 +345,7 @@ tokio::task::spawn_blocking(move || {
             let mut m = mirror_clone.lock().expect("mirror lock poisoned");
             m.parser.process(&data);
             m.upto = stream_offset + n as StreamOffset;
+            m.last_output = Instant::now();
         }
 
         // 3. Broadcast output to active WebSocket listeners.
