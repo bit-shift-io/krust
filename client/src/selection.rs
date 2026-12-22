@@ -1,32 +1,13 @@
 // Client text-selection helpers.
+//
+// Positions are `(line, col)`, where `line` is a `vt100::Screen::line` number:
+// rows below the top of the view, negative in history.
 
-use std::fmt;
-
-/// Selection mode for text selection
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SelectionMode {
-    /// No selection active
-    None,
-    /// Line-based selection following the terminal's text flow
-    Line,
-}
-
-impl fmt::Display for SelectionMode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let s = match self {
-            SelectionMode::None => "None",
-            SelectionMode::Line => "Line",
-        };
-        f.write_str(s)
-    }
-}
+pub(crate) type Pos = (i64, u16);
 
 /// Normalize selection coordinates into text-flow order so that `start`
 /// always comes before `end` (selection direction does not matter).
-pub(crate) fn normalized_bounds(
-    start: (u16, u16),
-    end: (u16, u16),
-) -> ((u16, u16), (u16, u16)) {
+pub(crate) fn normalized_bounds(start: Pos, end: Pos) -> (Pos, Pos) {
     if start <= end {
         (start, end)
     } else {
@@ -34,30 +15,21 @@ pub(crate) fn normalized_bounds(
     }
 }
 
-/// Whether cell (`row`, `col`) falls inside the line-based (text-flow)
-/// selection between `start` and `end`.
+/// The inclusive columns of `line` inside the line-based (text-flow) selection
+/// between `start` and `end`.
 ///
-/// This is not a box selection: the anchor row is selected from its anchor
-/// column to the end of the row, intermediate rows are selected in full, and
-/// the last row is selected from column 0 up to its end column. This mirrors
-/// how terminals highlight a linear selection.
-pub(crate) fn cell_is_selected(
-    start: (u16, u16),
-    end: (u16, u16),
-    row: u16,
-    col: u16,
-) -> bool {
+/// This is not a box selection: the first row runs from its column to the end,
+/// intermediate rows are selected in full, and the last row runs from column 0
+/// to its column.
+pub(crate) fn row_span(start: Pos, end: Pos, line: i64, cols: u16) -> Option<(u16, u16)> {
     let ((sr, sc), (er, ec)) = normalized_bounds(start, end);
-    if sr == er {
-        return row == sr && col >= sc && col <= ec;
+    if line < sr || line > er {
+        return None;
     }
-    if row == sr {
-        col >= sc
-    } else if row == er {
-        col <= ec
-    } else {
-        row > sr && row < er
-    }
+    let last = cols.saturating_sub(1);
+    let from = if line == sr { sc } else { 0 };
+    let to = if line == er { ec.min(last) } else { last };
+    (from <= to).then_some((from, to))
 }
 
 /// Whether a grid cell carries a glyph a selection could include.
@@ -75,19 +47,50 @@ pub(crate) fn cell_holds_text(cell: &vt100::Cell) -> bool {
     !cell.contents().trim().is_empty() || cell.is_wide_continuation()
 }
 
-/// Extract the text between two grid coordinates as a line-based (text-flow)
-/// selection.
+/// Extract the text between two positions as a line-based (text-flow)
+/// selection, including rows outside the view.
 ///
-/// Both `start` and `end` are inclusive cell coordinates, matching the cells
-/// highlighted by [`cell_is_selected`]. The extracted text joins the rows it
-/// crosses on newlines (except where the terminal wrapped the line), so it
-/// can span multiple lines for clipboard copying. Trailing newlines are
-/// trimmed so a selection ending on an empty row does not carry a stray `\n`.
-pub(crate) fn extract_selection(screen: &vt100::Screen, start: (u16, u16), end: (u16, u16)) -> String {
+/// Both ends are inclusive, matching [`row_span`]. Rows are joined on newlines
+/// except where the terminal wrapped the line, and trailing newlines are
+/// trimmed so a selection ending on an empty row carries no stray `\n`.
+pub(crate) fn extract_selection(screen: &vt100::Screen, start: Pos, end: Pos) -> String {
     let ((sr, sc), (er, ec)) = normalized_bounds(start, end);
-    // `contents_between` treats the end column as exclusive; the selection is
-    // inclusive, so extend by one cell.
-    let mut out = screen.contents_between(sr, sc, er, ec.saturating_add(1));
+    let mut out = String::new();
+    for line in sr..=er {
+        let Some(row) = screen.line(line) else {
+            continue;
+        };
+        let mut from = if line == sr { usize::from(sc) } else { 0 };
+        let to = if line == er {
+            (usize::from(ec) + 1).min(row.cells.len())
+        } else {
+            row.cells.len()
+        };
+        // Starting on the right half of a wide character takes all of it.
+        if row
+            .cells
+            .get(from)
+            .is_some_and(vt100::Cell::is_wide_continuation)
+        {
+            from -= 1;
+        }
+        let mut blanks = 0;
+        for cell in row.cells.get(from..to).unwrap_or_default() {
+            if cell.is_wide_continuation() {
+                continue;
+            }
+            if cell.has_contents() {
+                out.extend(std::iter::repeat_n(' ', blanks));
+                out.push_str(cell.contents());
+                blanks = 0;
+            } else {
+                blanks += 1;
+            }
+        }
+        if line != er && !row.wrapped {
+            out.push('\n');
+        }
+    }
     while out.ends_with('\n') {
         out.pop();
     }
@@ -97,45 +100,20 @@ pub(crate) fn extract_selection(screen: &vt100::Screen, start: (u16, u16), end: 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::{DEFAULT_COLS, DEFAULT_ROWS, SCROLLBACK_LEN};
+    use crate::core::{DEFAULT_COLS, DEFAULT_ROWS, SCROLLBACK_LEN};
     use vt100::Parser;
 
     #[test]
-    fn cell_is_selected_single_row_range() {
-        let start = (0, 1);
-        let end = (0, 4);
-        assert!(cell_is_selected(start, end, 0, 1));
-        assert!(cell_is_selected(start, end, 0, 3));
-        assert!(cell_is_selected(start, end, 0, 4));
-        assert!(!cell_is_selected(start, end, 0, 5));
-        assert!(!cell_is_selected(start, end, 0, 0));
-        assert!(!cell_is_selected(start, end, 1, 2));
-    }
-
-    #[test]
-    fn cell_is_selected_is_direction_agnostic() {
-        let a = (0, 3);
-        let b = (2, 5);
-        assert!(cell_is_selected(a, b, 0, 3));
-        assert!(cell_is_selected(a, b, 0, 70));
-        assert!(cell_is_selected(b, a, 0, 3));
-        assert!(cell_is_selected(a, b, 1, 0));
-        assert!(cell_is_selected(a, b, 1, 79));
-        assert!(cell_is_selected(a, b, 2, 5));
-        assert!(!cell_is_selected(a, b, 2, 6));
-        assert!(!cell_is_selected(a, b, 3, 0));
-    }
-
-    #[test]
-    fn cell_is_selected_middle_rows_are_fully_selected() {
-        assert!(cell_is_selected((0, 4), (3, 2), 1, 0));
-        assert!(cell_is_selected((0, 4), (3, 2), 2, 79));
-    }
-
-    #[test]
-    fn cell_is_selected_degenerate_single_cell() {
-        assert!(cell_is_selected((2, 2), (2, 2), 2, 2));
-        assert!(!cell_is_selected((2, 2), (2, 2), 2, 3));
+    fn row_span_follows_the_text_in_either_direction() {
+        let (a, b) = ((0, 3), (2, 5));
+        for (start, end) in [(a, b), (b, a)] {
+            assert_eq!(row_span(start, end, 0, 80), Some((3, 79)));
+            assert_eq!(row_span(start, end, 1, 80), Some((0, 79)));
+            assert_eq!(row_span(start, end, 2, 80), Some((0, 5)));
+            assert_eq!(row_span(start, end, 3, 80), None);
+            assert_eq!(row_span(start, end, -1, 80), None);
+        }
+        assert_eq!(row_span((2, 2), (2, 2), 2, 80), Some((2, 2)));
     }
 
     #[test]
@@ -241,7 +219,11 @@ mod tests {
         let mut parser = Parser::new(DEFAULT_ROWS, DEFAULT_COLS, SCROLLBACK_LEN);
         parser.process(b"abcdefghij");
         let last_col = DEFAULT_COLS - 1;
-        let out = extract_selection(parser.screen(), (0, 0), (DEFAULT_ROWS - 1, last_col));
+        let out = extract_selection(
+            parser.screen(),
+            (0, 0),
+            (i64::from(DEFAULT_ROWS) - 1, last_col),
+        );
         assert!(out.contains("abcdefghij"), "got {out:?}");
     }
 
@@ -250,8 +232,8 @@ mod tests {
         let parser = parser_with_text_on_last_row(b"abcdefghij");
         let out = extract_selection(
             parser.screen(),
-            (DEFAULT_ROWS - 1, 0),
-            (DEFAULT_ROWS - 1, DEFAULT_COLS - 1),
+            (i64::from(DEFAULT_ROWS) - 1, 0),
+            (i64::from(DEFAULT_ROWS) - 1, DEFAULT_COLS - 1),
         );
         assert_eq!(out, "abcdefghij");
     }
@@ -267,7 +249,7 @@ mod tests {
         }
         feed.extend(std::iter::repeat_n(b'x', DEFAULT_COLS as usize));
         parser.process(&feed);
-        let corner = (DEFAULT_ROWS - 1, DEFAULT_COLS - 1);
+        let corner = (i64::from(DEFAULT_ROWS) - 1, DEFAULT_COLS - 1);
         assert_eq!(extract_selection(parser.screen(), corner, corner), "x");
     }
 

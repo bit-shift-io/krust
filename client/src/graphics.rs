@@ -4,38 +4,7 @@
 // as solid rectangles instead of font text. Font glyphs paint slightly smaller
 // than their cell, which leaves ~1px horizontal / ~2px vertical background
 // seams between adjacent block and border cells. Geometry covers the cell
-// exactly (plus a small epsilon bleed) so grids and borders tile seamlessly.
-
-use crate::ffi::{self, JsHandle};
-use crate::measure::css_color;
-
-/// Overdraw amount (device px) for graphic cells, hiding anti-aliasing seams.
-pub(crate) const GRAPHIC_EPS: f64 = 0.7;
-
-/// Horizontal half of a box-drawing glyph.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum BarSide {
-    None,
-    Left,
-    Right,
-    Full,
-}
-
-/// Vertical half of a box-drawing glyph.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum StemSide {
-    None,
-    Up,
-    Down,
-    Full,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum LineWeight {
-    Light,
-    Heavy,
-    Double,
-}
+// exactly, so grids and borders tile seamlessly.
 
 /// Fractional rect + alpha for a block element, in cell units.
 pub(crate) fn block_geometry(c: char) -> Option<(f64, f64, f64, f64, f64)> {
@@ -53,105 +22,61 @@ pub(crate) fn block_geometry(c: char) -> Option<(f64, f64, f64, f64, f64)> {
     Some(g)
 }
 
-pub(crate) fn box_geometry(c: char) -> Option<(BarSide, StemSide, LineWeight)> {
-    use BarSide as B;
-    use LineWeight as W;
-    use StemSide as S;
-    let g = match c {
-        '\u{2500}' => (B::Full, S::None, W::Light),   // ─
-        '\u{2501}' => (B::Full, S::None, W::Heavy),   // ━
-        '\u{2502}' => (B::None, S::Full, W::Light),   // │
-        '\u{2503}' => (B::None, S::Full, W::Heavy),   // ┃
-        '\u{250C}' => (B::Right, S::Up, W::Light),    // ┌
-        '\u{250D}' => (B::Right, S::Up, W::Light),    // ┍
-        '\u{250E}' => (B::Right, S::Up, W::Heavy),    // ┎
-        '\u{250F}' => (B::Right, S::Up, W::Heavy),    // ┏
-        '\u{2510}' => (B::Left, S::Up, W::Light),     // ┐
-        '\u{2511}' => (B::Left, S::Up, W::Light),     // ┑
-        '\u{2512}' => (B::Left, S::Up, W::Heavy),     // ┒
-        '\u{2513}' => (B::Left, S::Up, W::Heavy),     // ┓
-        '\u{2514}' => (B::Right, S::Down, W::Light),  // └
-        '\u{2515}' => (B::Right, S::Down, W::Light),  // ┕
-        '\u{2516}' => (B::Right, S::Down, W::Heavy),  // ┖
-        '\u{2517}' => (B::Right, S::Down, W::Heavy),  // ┗
-        '\u{2518}' => (B::Left, S::Down, W::Light),   // ┘
-        '\u{2519}' => (B::Left, S::Down, W::Light),   // ┙
-        '\u{251A}' => (B::Left, S::Down, W::Heavy),   // ┚
-        '\u{251B}' => (B::Left, S::Down, W::Heavy),   // ┛
-        '\u{251C}' => (B::Right, S::Full, W::Light),  // ├
-        '\u{251D}' => (B::Right, S::Full, W::Light),  // ┝
-        '\u{251E}' => (B::Right, S::Up, W::Light),    // ┞
-        '\u{251F}' => (B::Right, S::Down, W::Light),  // ┟
-        '\u{2520}' => (B::Right, S::Up, W::Light),    // ┠
-        '\u{2521}' => (B::Right, S::Down, W::Light),  // ┡
-        '\u{2522}' => (B::Right, S::Full, W::Light),  // ┢
-        '\u{2523}' => (B::Right, S::Full, W::Heavy),  // ┣
-        '\u{2524}' => (B::Left, S::Full, W::Light),   // ┤
-        '\u{2525}' => (B::Left, S::Full, W::Light),   // ┥
-        '\u{2526}' => (B::Left, S::Up, W::Light),     // ┦
-        '\u{2527}' => (B::Left, S::Down, W::Light),   // ┧
-        '\u{2528}' => (B::Left, S::Up, W::Light),     // ┨
-        '\u{2529}' => (B::Left, S::Down, W::Light),   // ┩
-        '\u{252A}' => (B::Left, S::Full, W::Light),   // ┪
-        '\u{252B}' => (B::Left, S::Full, W::Heavy),   // ┫
-        '\u{252C}' => (B::Full, S::Up, W::Light),     // ┬
-        '\u{252D}' => (B::Full, S::Up, W::Light),     // ┭
-        '\u{252E}' => (B::Full, S::Up, W::Light),     // ┮
-        '\u{252F}' => (B::Full, S::Up, W::Light),     // ┯
-        '\u{2530}' => (B::Full, S::Up, W::Light),     // ┰
-        '\u{2531}' => (B::Full, S::Up, W::Light),     // ┱
-        '\u{2532}' => (B::Full, S::Up, W::Light),     // ┲
-        '\u{2533}' => (B::Full, S::Up, W::Heavy),     // ┳
-        '\u{2534}' => (B::Full, S::Down, W::Light),   // ┴
-        '\u{2535}' => (B::Full, S::Down, W::Light),   // ┵
-        '\u{2536}' => (B::Full, S::Down, W::Light),   // ┶
-        '\u{2537}' => (B::Full, S::Down, W::Light),   // ┷
-        '\u{2538}' => (B::Full, S::Down, W::Light),   // ┸
-        '\u{2539}' => (B::Full, S::Down, W::Light),   // ┹
-        '\u{253A}' => (B::Full, S::Down, W::Light),   // ┺
-        '\u{253B}' => (B::Full, S::Down, W::Heavy),   // ┻
-        '\u{253C}' => (B::Full, S::Full, W::Light),   // ┼
-        '\u{253D}' => (B::Full, S::Full, W::Light),   // ┽
-        '\u{253E}' => (B::Full, S::Full, W::Light),   // ┾
-        '\u{253F}' => (B::Full, S::Full, W::Light),   // ┿
-        '\u{2540}' => (B::Full, S::Full, W::Light),   // ╀
-        '\u{2541}' => (B::Full, S::Full, W::Light),   // ╁
-        '\u{2542}' => (B::Full, S::Full, W::Light),   // ╂
-        '\u{2543}' => (B::Right, S::Full, W::Light),  // ╃
-        '\u{2544}' => (B::Left, S::Full, W::Light),   // ╄
-        '\u{2545}' => (B::Full, S::Up, W::Light),     // ╅
-        '\u{2546}' => (B::Full, S::Down, W::Light),   // ╆
-        '\u{2547}' => (B::Right, S::Full, W::Light),  // ╇
-        '\u{2548}' => (B::Left, S::Full, W::Light),   // ╈
-        '\u{2549}' => (B::Full, S::Up, W::Light),     // ╉
-        '\u{254A}' => (B::Full, S::Down, W::Light),   // ╊
-        '\u{254B}' => (B::Full, S::Full, W::Heavy),   // ╋
-        '\u{2550}' => (B::Full, S::None, W::Double),  // ═
-        '\u{2551}' => (B::None, S::Full, W::Double),  // ║
-        '\u{2554}' => (B::Right, S::Up, W::Double),   // ╔
-        '\u{2557}' => (B::Left, S::Up, W::Double),    // ╗
-        '\u{255A}' => (B::Right, S::Down, W::Double), // ╚
-        '\u{255D}' => (B::Left, S::Down, W::Double),  // ╝
-        '\u{2560}' => (B::Right, S::Full, W::Double), // ╠
-        '\u{2563}' => (B::Left, S::Full, W::Double),  // ╣
-        '\u{2566}' => (B::Full, S::Up, W::Double),    // ╦
-        '\u{2569}' => (B::Full, S::Down, W::Double),  // ╩
-        '\u{256C}' => (B::Full, S::Full, W::Double),  // ╬
-        '\u{256D}' => (B::Right, S::Up, W::Light),    // ╭ rounded
-        '\u{256E}' => (B::Left, S::Up, W::Light),     // ╮ rounded
-        '\u{256F}' => (B::Left, S::Down, W::Light),   // ╯ rounded
-        '\u{2570}' => (B::Right, S::Down, W::Light),  // ╰ rounded
-        '\u{2504}' | '\u{2508}' | '\u{254C}' | '\u{254D}' => (B::Full, S::None, W::Light),
-        '\u{2505}' | '\u{2506}' | '\u{2507}' | '\u{2509}' | '\u{250A}' | '\u{250B}'
-        | '\u{254E}' | '\u{254F}' => (B::None, S::Full, W::Light),
-        _ => return None,
-    };
-    Some(g)
+/// Line weights of the four arms of a box-drawing glyph: 0 none, 1 light,
+/// 2 heavy, 3 double.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Arms {
+    up: u8,
+    down: u8,
+    left: u8,
+    right: u8,
 }
 
-/// Maximum rects a single graphic glyph expands to: ▣ is a frame of four bars
-/// plus a centered fill, and a double-line box paints a stem and a bar per line.
-pub(crate) const MAX_GRAPHIC_RECTS: usize = 5;
+/// Arms of `U+2500..=U+257F`, eight to a line, each `up down left right`.
+/// Zero entries (the diagonals) are left to the font.
+#[rustfmt::skip]
+const BOX_ARMS: [u16; 128] = [
+    11, 22, 1100, 2200, 11, 22, 1100, 2200,
+    11, 22, 1100, 2200, 101, 102, 201, 202,
+    110, 120, 210, 220, 1001, 1002, 2001, 2002,
+    1010, 1020, 2010, 2020, 1101, 1102, 2101, 1201,
+    2201, 2102, 1202, 2202, 1110, 1120, 2110, 1210,
+    2210, 2120, 1220, 2220, 111, 121, 112, 122,
+    211, 221, 212, 222, 1011, 1021, 1012, 1022,
+    2011, 2021, 2012, 2022, 1111, 1121, 1112, 1122,
+    2111, 1211, 2211, 2121, 2112, 1221, 1212, 2122,
+    1222, 2221, 2212, 2222, 11, 22, 1100, 2200,
+    33, 3300, 103, 301, 303, 130, 310, 330,
+    1003, 3001, 3003, 1030, 3010, 3030, 1103, 3301,
+    3303, 1130, 3310, 3330, 133, 311, 333, 1033,
+    3011, 3033, 1133, 3311, 3333, 101, 110, 1010,
+    1001, 0, 0, 0, 10, 1000, 1, 100,
+    20, 2000, 2, 200, 12, 1200, 21, 2100,
+];
+
+pub(crate) fn box_arms(c: char) -> Option<Arms> {
+    let index = u32::from(c).checked_sub(0x2500)?;
+    let code = *BOX_ARMS.get(index as usize)?;
+    (code != 0).then_some(Arms {
+        up: (code / 1000) as u8,
+        down: (code / 100 % 10) as u8,
+        left: (code / 10 % 10) as u8,
+        right: (code % 10) as u8,
+    })
+}
+
+/// How many dashes a dashed line is broken into.
+fn dashes(c: char) -> Option<u32> {
+    match c {
+        '\u{254c}'..='\u{254f}' => Some(2),
+        '\u{2504}'..='\u{2507}' => Some(3),
+        '\u{2508}'..='\u{250b}' => Some(4),
+        _ => None,
+    }
+}
+
+/// Maximum rects a single graphic glyph expands to: four arms of two lines.
+pub(crate) const MAX_GRAPHIC_RECTS: usize = 8;
 
 /// The `(x, y, w, h, alpha)` rects that paint one graphic glyph, backed by a
 /// fixed array so building the geometry allocates nothing. Derefs to the valid
@@ -198,12 +123,11 @@ pub(crate) fn graphic_cell_rects(
     ch: f64,
     scale: f64,
 ) -> Option<GraphicCellRects> {
-    let eps = GRAPHIC_EPS * scale;
     if let Some((fx0, fy0, fx1, fy1, alpha)) = block_geometry(c) {
-        let x = ox + fx0 * cw - eps;
-        let y = oy + fy0 * ch - eps;
-        let w = (fx1 - fx0) * cw + eps * 2.0;
-        let h = (fy1 - fy0) * ch + eps * 2.0;
+        let x = ox + fx0 * cw;
+        let y = oy + fy0 * ch;
+        let w = (fx1 - fx0) * cw;
+        let h = (fy1 - fy0) * ch;
         let mut out = GraphicCellRects::new();
         out.push((x, y, w, h, alpha));
         return Some(out);
@@ -223,95 +147,106 @@ pub(crate) fn graphic_cell_rects(
         let cy = oy + ch * 0.5;
         let inner = side * 0.34;
         let mut out = GraphicCellRects::new();
-        out.push((x0 - eps, y0 - eps, side + eps * 2.0, t + eps, 1.0));
-        out.push((x0 - eps, y1 - t - eps, side + eps * 2.0, t + eps, 1.0));
-        out.push((x0 - eps, y0 - eps, t + eps, side + eps * 2.0, 1.0));
-        out.push((x1 - t - eps, y0 - eps, t + eps, side + eps * 2.0, 1.0));
+        out.push((x0, y0, side, t, 1.0));
+        out.push((x0, y1 - t, side, t, 1.0));
+        out.push((x0, y0, t, side, 1.0));
+        out.push((x1 - t, y0, t, side, 1.0));
         out.push((cx - inner * 0.5, cy - inner * 0.5, inner, inner, 1.0));
         return Some(out);
     }
-    let (bar, stem, weight) = box_geometry(c)?;
-    let (t_css, gap_css) = box_line_width(weight);
-    let t = t_css * scale;
-    let gap = gap_css * scale;
+    let arms = box_arms(c)?;
     let cx = ox + cw * 0.5;
     let cy = oy + ch * 0.5;
-    let offsets: &[f64] = if gap > 0.0 { &[-gap, gap] } else { &[0.0] };
     let mut out = GraphicCellRects::new();
-    for &off in offsets {
-        if stem != StemSide::None {
-            let x = cx + off - t * 0.5;
-            let (y, h) = match stem {
-                StemSide::Full => (oy - eps, ch + eps * 2.0),
-                StemSide::Up => (oy - eps, cy - oy + t * 0.5 + eps),
-                StemSide::Down => {
-                    let y = cy - t * 0.5 - eps;
-                    (y, (oy + ch) - (cy - t * 0.5 - eps) + eps)
-                }
-                _ => unreachable!(),
-            };
-            out.push((x, y, t, h, 1.0));
+    let thickness = |w: u8| box_line_width(w) * scale;
+
+    if let Some(n) = dashes(c) {
+        let t = thickness(arms.left.max(arms.up));
+        let horizontal = arms.left > 0;
+        let step = if horizontal { cw } else { ch } / f64::from(n);
+        let gap = (step * 0.3).max(scale);
+        for i in 0..n {
+            let at = f64::from(i) * step + gap * 0.5;
+            if horizontal {
+                out.push((ox + at, cy - t * 0.5, step - gap, t, 1.0));
+            } else {
+                out.push((cx - t * 0.5, oy + at, t, step - gap, 1.0));
+            }
         }
-        if bar != BarSide::None {
-            let y = cy + off - t * 0.5;
-            let (x, w) = match bar {
-                BarSide::Full => (ox - eps, cw + eps * 2.0),
-                BarSide::Left => (ox - eps, cx - ox + t * 0.5 + eps),
-                BarSide::Right => {
-                    let x = cx - t * 0.5 - eps;
-                    (x, (ox + cw) - (cx - t * 0.5 - eps) + eps)
+        return Some(out);
+    }
+
+    // Distance of each line of a double pair from the cell's centre.
+    let d = 2.0 * scale;
+    // (weight, horizontal, towards the far edge)
+    for (w, horizontal, positive) in [
+        (arms.up, false, false),
+        (arms.down, false, true),
+        (arms.left, true, false),
+        (arms.right, true, true),
+    ] {
+        if w == 0 {
+            continue;
+        }
+        let t = thickness(w);
+        // The perpendicular arms before and after the line, and the arm that
+        // would carry this one straight through.
+        let (before, after) = if horizontal {
+            (arms.up, arms.down)
+        } else {
+            (arms.left, arms.right)
+        };
+        let through = match (horizontal, positive) {
+            (true, true) => arms.left,
+            (true, false) => arms.right,
+            (false, true) => arms.up,
+            (false, false) => arms.down,
+        };
+        let offsets: &[f64] = if w == 3 { &[-d, d] } else { &[0.0] };
+        for &off in offsets {
+            // Where the line starts, measured outwards from the centre.
+            let start = if before == 3 || after == 3 {
+                let same = if off < 0.0 { before } else { after };
+                if w != 3 && before == after && through > 0 {
+                    // A single line crossing a double one runs through.
+                    0.0
+                } else {
+                    let inner = if w == 3 { same == 3 } else { before == after };
+                    (if inner { d } else { -d }) - thickness(3) * 0.5
                 }
-                _ => unreachable!(),
+            } else {
+                -thickness(before.max(after)) * 0.5
             };
-            out.push((x, y, w, t, 1.0));
+            let (lo, len) = if horizontal { (ox, cw) } else { (oy, ch) };
+            let centre = lo + len * 0.5;
+            let (from, to) = if positive {
+                (centre + start, lo + len)
+            } else {
+                (lo, centre - start)
+            };
+            out.push(if horizontal {
+                (from, cy + off - t * 0.5, to - from, t, 1.0)
+            } else {
+                (cx + off - t * 0.5, from, t, to - from, 1.0)
+            });
         }
     }
     Some(out)
 }
 
-/// Paint a graphic glyph (block element or box-drawing) as geometry covering
-/// its cell. Returns `true` when handled (caller skips the font path).
-///
-/// `x`/`y` are the cell's top-left corner in CSS pixels, already offset by the
-/// grid origin.
-pub(crate) fn draw_graphic_cell(
-    ctx: JsHandle,
-    x: f64,
-    y: f64,
-    cw: f64,
-    ch: f64,
-    glyph: &str,
-    color: u32,
-) -> bool {
-    let Some(c) = glyph.chars().next() else {
-        return false;
-    };
-    let Some(rects) = graphic_cell_rects(c, x, y, cw, ch, 1.0) else {
-        return false;
-    };
-    ffi::ctx_set_fill_style(ctx, &css_color(color));
-    for (x, y, w, h, alpha) in rects.iter().copied() {
-        if alpha < 1.0 {
-            ffi::ctx_set_global_alpha(ctx, alpha);
-        }
-        ffi::ctx_fill_rect(ctx, x, y, w, h);
-        if alpha < 1.0 {
-            ffi::ctx_set_global_alpha(ctx, 1.0);
-        }
-    }
-    true
-}
-
-pub(crate) fn box_line_width(weight: LineWeight) -> (f64, f64) {
+/// Line thickness in CSS pixels for an arm weight (0 for no arm).
+fn box_line_width(weight: u8) -> f64 {
     match weight {
-        LineWeight::Light => (2.0, 0.0),
-        LineWeight::Heavy => (3.0, 0.0),
-        LineWeight::Double => (1.5, 3.0),
+        1 => 2.0,
+        2 => 3.5,
+        3 => 1.5,
+        _ => 0.0,
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::block_geometry;
     use super::graphic_cell_rects;
 
     /// `oy` is the pixel y of the cell's TOP edge (top-down convention, shared
@@ -344,28 +279,6 @@ mod tests {
     }
 
     #[test]
-    fn box_corners_point_the_right_way_up() {
-        let (ox, oy, cw, ch, scale) = (0.0f64, 100.0f64, 8.0f64, 18.0f64, 1.0);
-        let mid = oy + ch * 0.5;
-        // ┌ (right bar + UP stem): the stem must sit in the top half; └ (right
-        // bar + DOWN stem): the stem must sit in the bottom half. A vertically
-        // flipped renderer swaps them (┌ renders as └).
-        let tl = graphic_cell_rects('\u{250C}', ox, oy, cw, ch, scale).unwrap();
-        let bl = graphic_cell_rects('\u{2514}', ox, oy, cw, ch, scale).unwrap();
-        // First rect is the stem (bar rects are horizontal; only one arm each).
-        assert!(
-            rect_vcenter(&tl[0]) < mid,
-            "┌ stem must point up, painted below mid {}",
-            mid
-        );
-        assert!(
-            rect_vcenter(&bl[0]) >= mid,
-            "└ stem must point down, painted above mid {}",
-            mid
-        );
-    }
-
-    #[test]
     fn small_square_in_square_is_a_frame_plus_centered_fill() {
         let (ox, oy, cw, ch, scale) = (0.0f64, 100.0f64, 8.0f64, 18.0f64, 1.0);
         let rects = graphic_cell_rects('\u{25A3}', ox, oy, cw, ch, scale).unwrap();
@@ -390,15 +303,129 @@ mod tests {
         }
     }
 
-    /// Every glyph's rect count must fit the fixed buffer, and the widest
-    /// cases (double-line cross, ▣) must actually use it.
+    /// Every glyph's rect count must fit the fixed buffer.
     #[test]
     fn graphic_rect_counts_fit_the_fixed_buffer() {
-        let cross = graphic_cell_rects('\u{256C}', 0.0, 0.0, 8.0, 18.0, 1.0).unwrap();
-        assert_eq!(cross.len(), 4, "double cross = two line offsets x (stem+bar)");
-        let square = graphic_cell_rects('\u{25A3}', 0.0, 0.0, 8.0, 18.0, 1.0).unwrap();
-        assert_eq!(square.len(), 5, "▣ = four frame bars + fill");
-        let block = graphic_cell_rects('\u{2588}', 0.0, 0.0, 8.0, 18.0, 1.0).unwrap();
-        assert_eq!(block.len(), 1);
+        for c in ('\u{2500}'..='\u{25a3}').filter(|&c| c != '\u{2571}') {
+            let rects = graphic_cell_rects(c, 0.0, 0.0, 8.0, 18.0, 1.0);
+            assert!(
+                rects.is_none_or(|r| r.len() <= super::MAX_GRAPHIC_RECTS),
+                "{c}"
+            );
+        }
+    }
+
+    /// Whether any rect of `c` in an 8x18 cell covers the point, given as
+    /// fractions of the cell.
+    fn ink(c: char, fx: f64, fy: f64) -> bool {
+        let (x, y) = (fx * 8.0, fy * 18.0);
+        graphic_cell_rects(c, 0.0, 0.0, 8.0, 18.0, 1.0)
+            .unwrap_or_else(|| panic!("{c} has no geometry"))
+            .iter()
+            .any(|r| x >= r.0 && x <= r.0 + r.2 && y >= r.1 && y <= r.1 + r.3)
+    }
+
+    /// Which of the up, down, left and right edges the glyph reaches.
+    fn arms(c: char) -> [bool; 4] {
+        let any = |f: &dyn Fn(f64) -> bool| (0..=40).any(|i| f(f64::from(i) / 40.0));
+        [
+            any(&|x| ink(c, x, 0.01)),
+            any(&|x| ink(c, x, 0.99)),
+            any(&|y| ink(c, 0.01, y)),
+            any(&|y| ink(c, 0.99, y)),
+        ]
+    }
+
+    #[test]
+    fn box_arms_reach_the_edges_their_names_say() {
+        for (c, want) in [
+            ('┌', "dr"),
+            ('┐', "dl"),
+            ('└', "ur"),
+            ('┘', "ul"),
+            ('├', "udr"),
+            ('┤', "udl"),
+            ('┬', "dlr"),
+            ('┴', "ulr"),
+            ('┼', "udlr"),
+            ('╭', "dr"),
+            ('╯', "ul"),
+            ('┞', "udr"),
+            ('┮', "dlr"),
+            ('╃', "udlr"),
+            ('╔', "dr"),
+            ('╝', "ul"),
+            ('╠', "udr"),
+            ('╦', "dlr"),
+            ('╒', "dr"),
+            ('╢', "udl"),
+            ('╪', "udlr"),
+            ('╴', "l"),
+            ('╷', "d"),
+            ('╼', "lr"),
+        ] {
+            let got: String = "udlr"
+                .chars()
+                .zip(arms(c))
+                .filter(|a| a.1)
+                .map(|a| a.0)
+                .collect();
+            assert_eq!(got, want, "{c}");
+        }
+    }
+
+    #[test]
+    fn mixed_weights_thicken_only_their_own_arm() {
+        // ┝: light vertical, heavy right arm.
+        let height = |c: char, x: f64| {
+            (0..180)
+                .filter(|i| ink(c, x, f64::from(*i) / 180.0))
+                .count()
+        };
+        assert!(height('┝', 0.9) > height('├', 0.9));
+        let width = |c: char, y: f64| (0..80).filter(|i| ink(c, f64::from(*i) / 80.0, y)).count();
+        assert_eq!(width('┝', 0.1), width('├', 0.1));
+    }
+
+    #[test]
+    fn dashed_lines_have_gaps_and_keep_their_direction() {
+        for (c, horizontal) in [
+            ('┄', true),
+            ('┅', true),
+            ('┆', false),
+            ('┇', false),
+            ('┈', true),
+            ('┊', false),
+            ('╌', true),
+            ('╎', false),
+        ] {
+            let along: Vec<bool> = (0..72)
+                .map(|i| {
+                    let f = (f64::from(i) + 0.5) / 72.0;
+                    if horizontal {
+                        ink(c, f, 0.5)
+                    } else {
+                        ink(c, 0.5, f)
+                    }
+                })
+                .collect();
+            assert!(along.iter().any(|&b| b) && along.iter().any(|&b| !b), "{c}");
+        }
+    }
+
+    #[test]
+    fn double_corners_leave_the_middle_open() {
+        assert!(!ink('╬', 0.5, 0.5));
+        assert!(!ink('╠', 0.5, 0.5));
+        assert!(ink('╪', 0.5, 0.5), "the single line runs through");
+    }
+
+    #[test]
+    fn block_elements() {
+        assert_eq!(block_geometry('\u{2588}'), Some((0.0, 0.0, 1.0, 1.0, 1.0)));
+        assert_eq!(block_geometry('\u{2580}').map(|g| g.3), Some(0.5));
+        assert_eq!(block_geometry('\u{2592}').map(|g| g.4), Some(0.5));
+        assert_eq!(block_geometry('A'), None);
+        assert!(graphic_cell_rects('A', 0.0, 0.0, 8.0, 18.0, 1.0).is_none());
     }
 }

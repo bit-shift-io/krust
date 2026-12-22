@@ -4,31 +4,28 @@
 // given a 2D context before the renderer choice is made (a canvas only supports
 // one context type).
 
+use crate::core::SIZE_RANGE;
 use crate::ffi::{self, JsHandle};
 
-/// Epsilon to prevent 1-pixel anti-aliasing gaps between adjacent cell rects
-pub(crate) const CELL_EPSILON: f64 = 0.5;
-
-/// CSS `font-family` list for the WebGL2 atlas rasterizer. It is the same
-/// family list as [`FONT_STACK`] (minus the size/line-height prefix), so the GL
-/// atlas and the Canvas 2D reference resolve identical families and per-glyph
-/// fallback. Only the wasm atlas rasterizer consumes it.
+/// CSS `font-family` list shared by both renderers.
 #[cfg(target_arch = "wasm32")]
 pub(crate) const FONT_FAMILIES: &str = "'JetBrains Mono', 'Fira Code', Menlo, Consolas, monospace";
 
 /// CSS font size (px) the Canvas 2D renderer draws text at. The WebGL2 atlas
 /// rasterizes glyphs at `FONT_SIZE_CSS * dpr` device px to match.
+#[cfg(target_arch = "wasm32")]
 pub(crate) const FONT_SIZE_CSS: f64 = 14.0;
 
-/// CSS font stack used by the canvas-2D glyph renderer (native vector text).
-pub(crate) const FONT_STACK: &str =
-    "14px/18px 'JetBrains Mono', 'Fira Code', Menlo, Consolas, monospace";
-/// Bold variant of [`FONT_STACK`].
-pub(crate) const FONT_STACK_BOLD: &str =
-    "bold 14px/18px 'JetBrains Mono', 'Fira Code', Menlo, Consolas, monospace";
+/// Canvas 2D fonts by style: bold is bit 0, italic bit 1.
+pub(crate) const FONT_STACKS: [&str; 4] = [
+    "14px/18px 'JetBrains Mono', 'Fira Code', Menlo, Consolas, monospace",
+    "bold 14px/18px 'JetBrains Mono', 'Fira Code', Menlo, Consolas, monospace",
+    "italic 14px/18px 'JetBrains Mono', 'Fira Code', Menlo, Consolas, monospace",
+    "italic bold 14px/18px 'JetBrains Mono', 'Fira Code', Menlo, Consolas, monospace",
+];
 
 /// Glyph shapes the renderer actually draws. Cell height is measured from these
-/// (see [`measure_cell_dimensions`]), so box-drawing/braille rows tile with no
+/// (see [`measure_cell_dimensions_scratch`]), so box-drawing/braille rows tile with no
 /// hairline seams regardless of which font the user's system resolves to.
 const MEASURE_PROBES: &[&str] = &["W", "0", "g", "j", "│", "─", "█", "▀", "░", "⠋", "⣿"];
 
@@ -62,7 +59,7 @@ fn rasterized_glyph_height_max(probes: &[&str], _font_ctx: JsHandle) -> Option<f
             ffi::release(scratch);
             return None;
         }
-        ffi::ctx_set_font(ctx, FONT_STACK);
+        ffi::ctx_set_font(ctx, FONT_STACKS[0]);
         ffi::ctx_set_fill_style(ctx, "#ffffff");
         ffi::ctx_set_text_baseline(ctx, "alphabetic");
         ffi::ctx_fill_text(ctx, ch, 8.0, 40.0);
@@ -111,7 +108,7 @@ fn rasterized_glyph_height_max(probes: &[&str], _font_ctx: JsHandle) -> Option<f
 /// context. Returns `(width, height)`, where `height` is `None` when no ink
 /// fallback could be computed (caller should then use the painted-glyph path).
 fn measure_text_advance(ctx: JsHandle) -> (f64, Option<f64>) {
-    ffi::ctx_set_font(ctx, FONT_STACK);
+    ffi::ctx_set_font(ctx, FONT_STACKS[0]);
     let mut width = 14.0f64;
     let tm = ffi::ctx_measure_text(ctx, "W");
     if tm != 0 {
@@ -141,17 +138,9 @@ fn measure_text_advance(ctx: JsHandle) -> (f64, Option<f64>) {
 /// vertical seams between rows of `│`/`─` in box-drawing UIs (opencode borders,
 /// `htop`, `vim` splits, ...). Measuring ink directly makes the cell pitch match
 /// the painted glyphs for whatever font the system resolves the stack to.
-pub(crate) fn measure_cell_dimensions(ctx: JsHandle) -> (f64, f64) {
-    let (width, fallback) = measure_text_advance(ctx);
-    finish_cell_dims(
-        width,
-        rasterized_glyph_height_max(MEASURE_PROBES, ctx).or(fallback),
-    )
-}
-
-/// Measure cell dimensions using a throwaway scratch canvas, so the real
-/// terminal canvas is never given a 2D context. This keeps the canvas free for
-/// a later `get_context("webgl2")` (a canvas may only have one context type).
+///
+/// A throwaway canvas is measured, so the real one is never given a 2D context
+/// (a canvas may only have one context type).
 pub(crate) fn measure_cell_dimensions_scratch() -> Option<(f64, f64)> {
     let win = ffi::window();
     if win == 0 {
@@ -213,7 +202,9 @@ fn finish_cell_dims(width: f64, height: Option<f64>) -> (f64, f64) {
 /// the atlas slot at least as wide as the font's real advance, so a wide glyph
 /// is never clipped at the right edge of its cell.
 pub(crate) fn device_pitch(css: f64, dpr: f64) -> i64 {
-    (css.max(1.0) * dpr.max(1.0)).ceil().max(1.0) as i64
+    // The slack keeps an already snapped `n / dpr` at `n`: multiplying back
+    // can land a hair above it, and ceiling would then grow it on every fit.
+    (css.max(1.0) * dpr.max(1.0) - 1e-6).ceil().max(1.0) as i64
 }
 
 /// Fit a cell grid inside `avail` device pixels and center it in the leftover.
@@ -229,6 +220,69 @@ pub(crate) fn fit_grid(avail: i64, cell: i64) -> (i64, i64) {
     let cell = cell.max(1);
     let count = avail / cell;
     (count, (avail - count * cell) / 2)
+}
+
+/// Where the grid goes in a canvas, in device pixels.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Layout {
+    pub(crate) cell_w: u32,
+    pub(crate) cell_h: u32,
+    pub(crate) cols: u16,
+    pub(crate) rows: u16,
+    pub(crate) origin_x: u32,
+    pub(crate) origin_y: u32,
+    pub(crate) dpr: f64,
+}
+
+impl Layout {
+    /// Fit as many whole cells of the measured CSS size as go into `width` x
+    /// `height` device pixels. The measured size is never the snapped one, so
+    /// a change of `dpr` starts over from it.
+    pub(crate) fn fit(measured: (f64, f64), dpr: f64, width: i64, height: i64) -> Self {
+        let dpr = dpr.max(1.0);
+        let cell_w = device_pitch(measured.0, dpr);
+        let cell_h = device_pitch(measured.1, dpr);
+        let (cols, origin_x) = fit_grid(width, cell_w);
+        let (rows, origin_y) = fit_grid(height, cell_h);
+        let clamp = |n: i64| n.clamp(i64::from(SIZE_RANGE.0), i64::from(SIZE_RANGE.1)) as u16;
+        Self {
+            cell_w: cell_w as u32,
+            cell_h: cell_h as u32,
+            cols: clamp(cols),
+            rows: clamp(rows),
+            origin_x: origin_x as u32,
+            origin_y: origin_y as u32,
+            dpr,
+        }
+    }
+
+    /// The cell size in CSS pixels, which the page hit-tests with.
+    pub(crate) fn css_cell(&self) -> (f64, f64) {
+        (
+            f64::from(self.cell_w) / self.dpr,
+            f64::from(self.cell_h) / self.dpr,
+        )
+    }
+
+    /// The grid origin in CSS pixels.
+    pub(crate) fn css_origin(&self) -> (f64, f64) {
+        (
+            f64::from(self.origin_x) / self.dpr,
+            f64::from(self.origin_y) / self.dpr,
+        )
+    }
+
+    /// The cell under a canvas-relative CSS point, clamped to the grid.
+    pub(crate) fn cell_at(&self, x: f64, y: f64) -> (u16, u16) {
+        let index = |css: f64, origin: u32, cell: u32, count: u16| {
+            let px = (css * self.dpr - f64::from(origin)).max(0.0);
+            (px / f64::from(cell.max(1))).min(f64::from(count.saturating_sub(1))) as u16
+        };
+        (
+            index(y, self.origin_y, self.cell_h, self.rows),
+            index(x, self.origin_x, self.cell_w, self.cols),
+        )
+    }
 }
 
 /// Format a `0xRRGGBB` integer as an HTML/CSS `#rrggbb` string.
@@ -287,5 +341,45 @@ mod tests {
                 assert_eq!(device_pitch(snapped, dpr), dev);
             }
         }
+    }
+
+    #[test]
+    fn snapping_an_already_snapped_size_does_not_grow_it() {
+        for dpr in [1.0, 1.1, 1.2, 1.25, 1.5, 1.75, 2.0, 2.4, 3.0] {
+            // A CSS size under a pixel is clamped, so start above that.
+            for n in 4..200i64 {
+                assert_eq!(device_pitch(n as f64 / dpr, dpr), n, "{n} at {dpr}");
+            }
+        }
+    }
+
+    #[test]
+    fn layout_follows_the_device_pixel_ratio() {
+        let one = Layout::fit((8.0, 18.0), 1.0, 800, 360);
+        assert_eq!(
+            (one.cell_w, one.cell_h, one.cols, one.rows),
+            (8, 18, 100, 20)
+        );
+        let zoomed = Layout::fit((8.0, 18.0), 1.2, 960, 432);
+        assert_eq!((zoomed.cell_w, zoomed.cell_h), (10, 22));
+        // Going back gives the first layout: nothing accumulates.
+        assert_eq!(Layout::fit((8.0, 18.0), 1.0, 800, 360), one);
+    }
+
+    #[test]
+    fn layout_clamps_the_grid() {
+        let tiny = Layout::fit((8.0, 18.0), 1.0, 1, 1);
+        assert_eq!((tiny.cols, tiny.rows), (2, 2));
+        let huge = Layout::fit((1.0, 1.0), 1.0, 100_000, 100_000);
+        assert_eq!((huge.cols, huge.rows), (1000, 1000));
+    }
+
+    #[test]
+    fn points_map_to_cells_through_the_margin() {
+        let l = Layout::fit((8.0, 18.0), 2.0, 170, 80);
+        assert_eq!((l.cell_w, l.origin_x, l.cols), (16, 5, 10));
+        assert_eq!(l.cell_at(0.0, 0.0), (0, 0));
+        assert_eq!(l.cell_at(10.5, 20.0), (1, 1));
+        assert_eq!(l.cell_at(999.0, 999.0), (1, 9));
     }
 }
