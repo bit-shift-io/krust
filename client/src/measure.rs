@@ -213,7 +213,9 @@ fn finish_cell_dims(width: f64, height: Option<f64>) -> (f64, f64) {
 /// the atlas slot at least as wide as the font's real advance, so a wide glyph
 /// is never clipped at the right edge of its cell.
 pub(crate) fn device_pitch(css: f64, dpr: f64) -> i64 {
-    (css.max(1.0) * dpr.max(1.0)).ceil().max(1.0) as i64
+    // The slack keeps an already snapped `n / dpr` at `n`: multiplying back
+    // can land a hair above it, and ceiling would then grow it on every fit.
+    (css.max(1.0) * dpr.max(1.0) - 1e-6).ceil().max(1.0) as i64
 }
 
 /// Fit a cell grid inside `avail` device pixels and center it in the leftover.
@@ -285,6 +287,16 @@ mod tests {
                 // or the page's hit-testing drifts away from what is drawn.
                 let snapped = dev as f64 / dpr;
                 assert_eq!(device_pitch(snapped, dpr), dev);
+            }
+        }
+    }
+
+    #[test]
+    fn snapping_an_already_snapped_size_does_not_grow_it() {
+        for dpr in [1.0, 1.1, 1.2, 1.25, 1.5, 1.75, 2.0, 2.4, 3.0] {
+            // A CSS size under a pixel is clamped, so start above that.
+            for n in 4..200i64 {
+                assert_eq!(device_pitch(n as f64 / dpr, dpr), n, "{n} at {dpr}");
             }
         }
     }
