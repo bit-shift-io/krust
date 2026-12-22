@@ -173,6 +173,9 @@ Krust is a Rust terminal emulator with a two-crate workspace:
   and reset), a hand over a link (`OSC 8`, else `url_at` in `links.rs`), the
   arrow while the app tracks the mouse (I-beam with Shift), else the I-beam
   over glyphs only.
+- **A click on a link is krust's.** It opens on release (`http`, `https`,
+  `mailto` only) and a mouse-tracking app never sees it, or it would open the
+  link too. Dragging off the link hands the app the withheld press.
 - **The text cursor follows glyphs, not the canvas.** `#terminal-canvas` has
   no blanket `cursor: text`; `cursorFor` asks `cell_has_text`
   instead. Two reasons it cannot be simpler: the grid is centered in a canvas

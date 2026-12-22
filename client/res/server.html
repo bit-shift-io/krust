@@ -1175,29 +1175,37 @@
             return e.shiftKey;
         }
 
+        // The link under the last left press, until it is released.
+        let pressedLink = null;
+
+        // Untrusted output can emit `javascript:` or `data:` links, which would
+        // run script here; only these schemes are ever opened.
+        function openableUrl(uri) {
+            try {
+                const parsed = new URL(uri);
+                return ['http:', 'https:', 'mailto:'].includes(parsed.protocol) ? parsed.href : null;
+            } catch (_) {
+                return null;
+            }
+        }
+
         window.addEventListener('mousedown', (e) => {
             if (e.button > 2) return; // back/forward buttons: not reported, no selection
             if (scrollbarEl.contains(e.target)) return; // the scrollbar owns its own drag
             const cell = cellFromPoint(e.clientX, e.clientY);
-            // Only inside the grid: `cellFromPoint` clamps, so a click in the
-            // margin would otherwise open the nearest cell's link.
-            if ((isMac ? e.metaKey : e.ctrlKey) && e.button === 0 && pointInGrid(e.clientX, e.clientY)) {
-                // Modifier-click opens the link under the cursor instead of
-                // reporting the click to the app.
-                const uri = callStringExport(hyperlink_at, cell.row, cell.col);
-                if (uri) {
-                    e.preventDefault();
-                    // Validate the URI scheme before opening. Untrusted output
-                    // emitting \x1b]8;;javascript:... or data:... links can
-                    // trigger client-side script execution (XSS).
-                    try {
-                        const parsed = new URL(uri);
-                        if (parsed.protocol === 'http:' || parsed.protocol === 'https:' || parsed.protocol === 'mailto:') {
-                            window.open(parsed.href, '_blank', 'noopener,noreferrer');
-                        }
-                    } catch (_) {}
-                    return;
-                }
+            // A click on a link is krust's: it opens on release, and an app
+            // with the mouse is not told, or it would open the link as well.
+            // Shift is left for selecting.
+            pressedLink = null;
+            if (e.button === 0 && !e.shiftKey && pointInGrid(e.clientX, e.clientY)) {
+                const url = openableUrl(callStringExport(hyperlink_at, cell.row, cell.col));
+                if (url) pressedLink = { url, cell };
+            }
+            if (pressedLink && mouse_tracking() === 1) {
+                e.preventDefault();
+                mousePhase = 'link';
+                clear_selection();
+                return;
             }
             if (mouse_tracking() === 1 && !forceNativeSelection(e)) {
                 e.preventDefault();
@@ -1251,6 +1259,14 @@
             const cell = cellFromPoint(e.clientX, e.clientY);
             lastPointer = { x: e.clientX, y: e.clientY, shift: e.shiftKey };
             updateCursor();
+            // Dragging off the link makes it an ordinary drag, so hand the app
+            // the press it has not seen yet.
+            if (mousePhase === 'link' && (cell.row !== pressedLink.cell.row || cell.col !== pressedLink.cell.col)) {
+                mousePhase = 'capture';
+                sendMouseEvent(MOUSE_PRESS, 0, pressedLink.cell, e);
+                pressedLink = null;
+            }
+            if (mousePhase === 'link') return;
             if (mousePhase === 'capture') {
                 // Report motion only while a button is actually held; the
                 // protocol filter in wasm drops it if the app did not ask
@@ -1270,6 +1286,16 @@
         });
 
         window.addEventListener('mouseup', (e) => {
+            if (pressedLink && e.button === 0) {
+                const { url } = pressedLink;
+                pressedLink = null;
+                // A drag that selected text is not a click.
+                if (!selMoved) window.open(url, '_blank', 'noopener,noreferrer');
+                if (mousePhase === 'link') {
+                    mousePhase = 'idle';
+                    return;
+                }
+            }
             if (mousePhase === 'capture') {
                 sendMouseEvent(MOUSE_RELEASE, e.button, cellFromPoint(e.clientX, e.clientY), e);
                 // Keep capturing while other buttons are still held down.

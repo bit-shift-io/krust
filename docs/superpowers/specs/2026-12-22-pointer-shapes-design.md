@@ -17,8 +17,10 @@ The first rule that matches decides the pointer:
 - A link is an embedded hyperlink (OSC 8) or an `http://` / `https://` address
   in the text. Addresses that the terminal wrapped onto the next line count as
   one. Trailing punctuation isn't part of the address.
-- Ctrl+click (Cmd on Mac) opens either kind, including inside apps that use the
-  mouse. A plain click behaves as it does now.
+- A click opens either kind in a new tab, including inside apps that use the
+  mouse, which are not told about that click. Ctrl+click does the same.
+  Dragging from a link, or Shift+click, selects or drags as before. Only
+  `http`, `https` and `mailto` links open.
 - Pressing or releasing Shift updates the pointer without moving the mouse.
 
 ## How
