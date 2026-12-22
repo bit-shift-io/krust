@@ -29,17 +29,21 @@ async fn main() {
         config: Arc::new(config.clone()),
     };
 
-    let app = Router::new()
+    let listener = tokio::net::TcpListener::bind(&config.bind_addr()).await.unwrap();
+    println!("Web terminal listening on http://{}/", config.bind_addr());
+    axum::serve(listener, app(state)).await.unwrap();
+}
+
+fn app(state: session::AppState) -> Router {
+    Router::new()
         .route("/", get(handlers::index))
         .route("/ws", get(handlers::ws_handler))
         .route("/pkg/terminal_client_bg.wasm", get(handlers::pkg_wasm))
         .route("/krust_runtime.js", get(handlers::runtime_js))
-        .layer(CorsLayer::permissive());
-    let app = app.with_state(state);
-
-    let listener = tokio::net::TcpListener::bind(&config.bind_addr()).await.unwrap();
-    println!("Web terminal listening on http://{}/", config.bind_addr());
-    axum::serve(listener, app).await.unwrap();
+        .layer(CorsLayer::permissive())
+        // Added after the CORS layer, so other websites cannot read it.
+        .route("/sessions", get(handlers::list_sessions))
+        .with_state(state)
 }
 
 #[cfg(test)]
@@ -439,5 +443,131 @@ mod tests {
         assert_eq!(retained[0], 0x1b);
         assert_eq!(&retained[1..], b"[1;1Hmoredtail");
         assert_eq!(start, 10);
+    }
+
+    fn test_state(host: &str) -> AppState {
+        AppState {
+            sessions: Default::default(),
+            config: std::sync::Arc::new(config::KrustConfig {
+                host: host.to_string(),
+                ..config::KrustConfig::default()
+            }),
+        }
+    }
+
+    async fn get_sessions(
+        state: &AppState,
+        headers: &[(&str, &str)],
+    ) -> (axum::http::response::Parts, Vec<serde_json::Value>) {
+        let mut request = axum::http::Request::builder().uri("/sessions");
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        let response = app(state.clone())
+            .oneshot(request.body(axum::body::Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let (parts, body) = response.into_parts();
+        let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+        (parts, serde_json::from_slice(&bytes).unwrap_or_default())
+    }
+
+    /// Spawn a session and wait for its shell to stop printing, so a test can
+    /// set `last_output` without the shell overwriting it.
+    async fn quiet_session(state: &AppState, id: &str) -> std::sync::Arc<session::Session> {
+        let s = session::get_or_create_session(state, id, None).await;
+        let started = std::time::Instant::now();
+        while started.elapsed() < std::time::Duration::from_secs(10) {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            let m = s.mirror.lock().unwrap();
+            if m.upto > 0 && m.last_output.elapsed() > std::time::Duration::from_millis(500) {
+                break;
+            }
+        }
+        s
+    }
+
+    /// End the test shells; the blocking PTY readers would otherwise keep the
+    /// test runtime from shutting down.
+    async fn end_shells(sessions: &[&session::Session]) {
+        for s in sessions {
+            let writer = s.writer.clone();
+            tokio::task::spawn_blocking(move || {
+                session::pty_write_locked(&writer, b"exit\n").unwrap();
+            })
+            .await
+            .unwrap();
+        }
+    }
+
+    fn set_idle(s: &session::Session, secs: u64) {
+        s.mirror.lock().unwrap().last_output =
+            std::time::Instant::now() - std::time::Duration::from_secs(secs);
+    }
+
+    fn ids(list: &[serde_json::Value]) -> Vec<&str> {
+        list.iter().map(|s| s["id"].as_str().unwrap()).collect()
+    }
+
+    const LOCAL: (&str, &str) = ("host", "localhost:3999");
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sessions_are_listed_most_recent_first() {
+        let state = test_state("127.0.0.1");
+        let old = quiet_session(&state, "aaaa").await;
+        let new = quiet_session(&state, "bbbb").await;
+        set_idle(&old, 60);
+        set_idle(&new, 5);
+
+        let (_, list) = get_sessions(&state, &[LOCAL]).await;
+        end_shells(&[&old, &new]).await;
+
+        assert_eq!(ids(&list), ["bbbb", "aaaa"]);
+        assert!(list[0]["idle_secs"].as_u64().unwrap() >= 5);
+        assert!(list[0]["title"].is_string());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn exited_sessions_are_not_listed() {
+        let state = test_state("127.0.0.1");
+        let gone = quiet_session(&state, "gone").await;
+        gone.is_alive.store(false, Ordering::SeqCst);
+
+        let (parts, list) = get_sessions(&state, &[LOCAL]).await;
+        end_shells(&[&gone]).await;
+
+        assert_eq!(parts.status, axum::http::StatusCode::OK);
+        assert!(list.is_empty());
+    }
+
+    #[tokio::test]
+    async fn sessions_has_no_cors_headers() {
+        let state = test_state("127.0.0.1");
+        let (parts, _) =
+            get_sessions(&state, &[LOCAL, ("origin", "http://evil.example")]).await;
+        assert_eq!(parts.status, axum::http::StatusCode::OK);
+        assert!(!parts.headers.contains_key("access-control-allow-origin"));
+    }
+
+    #[tokio::test]
+    async fn sessions_rejects_a_foreign_host_on_loopback() {
+        let state = test_state("127.0.0.1");
+        for host in ["evil.example", "localhost.evil.example:3999"] {
+            let (parts, _) = get_sessions(&state, &[("host", host)]).await;
+            assert_eq!(parts.status, axum::http::StatusCode::FORBIDDEN, "{host}");
+        }
+        let (parts, _) = get_sessions(&state, &[]).await;
+        assert_eq!(parts.status, axum::http::StatusCode::FORBIDDEN, "no Host");
+        for host in ["localhost", "127.0.0.1:3999", "[::1]:3999", "[::1]"] {
+            let (parts, _) = get_sessions(&state, &[("host", host)]).await;
+            assert_eq!(parts.status, axum::http::StatusCode::OK, "{host}");
+        }
+    }
+
+    #[tokio::test]
+    async fn sessions_accepts_any_host_on_lan() {
+        let state = test_state("0.0.0.0");
+        let (parts, _) = get_sessions(&state, &[("host", "192.168.1.9:3000")]).await;
+        assert_eq!(parts.status, axum::http::StatusCode::OK);
     }
 }

@@ -11,12 +11,16 @@ use axum::{
     },
     http::header,
     http::HeaderMap,
-    response::IntoResponse,
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    Json,
 };
+use std::sync::atomic::Ordering;
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use tokio::sync::broadcast;
 
+use crate::info::{is_loopback_host, SessionSummary};
 use crate::replay::{alt_align_prelude, replay_image};
 use crate::session::{
     binary_chunks, get_or_create_session, pty_size, pty_write_locked, AppState, History, MirrorArc,
@@ -305,6 +309,42 @@ pub(crate) async fn runtime_js() -> ([(header::HeaderName, &'static str); 2], &'
         ],
         RUNTIME_JS,
     )
+}
+
+/// List the running terminals, most recently active first, for the page's
+/// session menu. Unlike the other routes this one has no CORS headers, and on
+/// a loopback bind it only answers to a loopback `Host`.
+pub(crate) async fn list_sessions(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let local = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(is_loopback_host);
+    if !state.config.is_lan() && !local {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+
+    let mut rows: Vec<_> = state
+        .sessions
+        .read()
+        .await
+        .iter()
+        .filter(|(_, s)| s.is_alive.load(Ordering::SeqCst))
+        .map(|(id, s)| {
+            let m = s.mirror.lock().expect("mirror lock poisoned");
+            (m.last_output, id.clone(), m.parser.callbacks().name())
+        })
+        .collect();
+    rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+    let list: Vec<SessionSummary> = rows
+        .into_iter()
+        .map(|(last_output, id, title)| SessionSummary {
+            id,
+            title,
+            idle_secs: last_output.elapsed().as_secs(),
+        })
+        .collect();
+    ([(header::CACHE_CONTROL, "no-store")], Json(list)).into_response()
 }
 
 pub(crate) async fn ws_handler(

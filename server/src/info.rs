@@ -1,5 +1,23 @@
 // What the session menu knows about a terminal.
 
+/// One row of `GET /sessions`.
+#[derive(serde::Serialize)]
+pub(crate) struct SessionSummary {
+    pub(crate) id: String,
+    pub(crate) title: String,
+    pub(crate) idle_secs: u64,
+}
+
+/// Whether a `Host` header names this machine. A page on another domain that
+/// DNS-rebinds to 127.0.0.1 still sends its own name here.
+pub(crate) fn is_loopback_host(host: &str) -> bool {
+    let name = match host.rsplit_once(':') {
+        Some((name, port)) if port.bytes().all(|b| b.is_ascii_digit()) => name,
+        _ => host,
+    };
+    matches!(name, "localhost" | "127.0.0.1" | "[::1]")
+}
+
 /// Longest title or folder name kept, in characters.
 const MAX_NAME_CHARS: usize = 200;
 
