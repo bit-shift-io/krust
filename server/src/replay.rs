@@ -24,7 +24,10 @@
 // state (DECSET 1049 unconditionally clears the alt grid, so the image
 // always paints onto a blank target), and a final CUP pins the cursor. The
 // stream is ordinary terminal output — no client or protocol changes.
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use vt100::Parser;
+
+use crate::info::Modes;
 
 /// The private-mode prelude that moves a parser from the normal screen to the
 /// alternate one, or `None` when no change is needed.
@@ -43,6 +46,23 @@ pub(crate) fn alt_align_prelude(currently_alt: bool, want_alt: bool) -> Option<&
         (true, false) => Some(b"\x1b[?1049l"),
         _ => None,
     }
+}
+
+/// [`replay_image`] plus the modes it cannot see. A panic while parsing
+/// `retained` falls back to a plain dump rather than losing the connection.
+pub(crate) fn screen_image(screen: &vt100::Screen, modes: Modes, retained: &[u8]) -> Vec<u8> {
+    let mut img =
+        catch_unwind(AssertUnwindSafe(|| replay_image(screen, retained))).unwrap_or_else(|_| {
+            eprintln!("krust: building the screen image panicked; sending a plain dump");
+            let mut img = b"\x1bc".to_vec();
+            if screen.alternate_screen() {
+                img.extend_from_slice(b"\x1b[?1049h");
+            }
+            img.extend(screen.state_formatted());
+            img
+        });
+    modes.restore(&mut img);
+    img
 }
 
 /// Build the ANSI stream that repaints the mirror's current screen.
@@ -282,7 +302,13 @@ mod tests {
     fn alignment_prelude_is_only_emitted_when_the_grids_differ() {
         assert_eq!(alt_align_prelude(false, false), None);
         assert_eq!(alt_align_prelude(true, true), None);
-        assert_eq!(alt_align_prelude(false, true), Some(b"\x1b[?1049h".as_slice()));
-        assert_eq!(alt_align_prelude(true, false), Some(b"\x1b[?1049l".as_slice()));
+        assert_eq!(
+            alt_align_prelude(false, true),
+            Some(b"\x1b[?1049h".as_slice())
+        );
+        assert_eq!(
+            alt_align_prelude(true, false),
+            Some(b"\x1b[?1049l".as_slice())
+        );
     }
 }

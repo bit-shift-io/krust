@@ -11,37 +11,42 @@ use axum::{
     },
     http::header,
     http::HeaderMap,
+    http::HeaderValue,
     http::StatusCode,
     response::{IntoResponse, Response},
     Json,
 };
-use std::sync::atomic::Ordering;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{
+    stream::{SplitSink, SplitStream},
+    SinkExt, StreamExt,
+};
 use serde::Deserialize;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
 use tokio::sync::broadcast;
 
+use crate::history::{Resync, StreamOffset};
 use crate::info::{is_loopback_host, SessionSummary};
-use crate::replay::{alt_align_prelude, replay_image};
-use crate::session::{
-    binary_chunks, get_or_create_session, pty_size, pty_write_locked, AppState, History, MirrorArc,
-    StreamOffset,
-};
+use crate::replay::{alt_align_prelude, screen_image};
+use crate::session::{attach, lock, AppState, Session};
 
 const INDEX_HTML: &str = include_str!("../../client/res/server.html");
 const RUNTIME_JS: &str = include_str!("../../client/res/krust_runtime.js");
 const TERMINAL_WASM: &[u8] =
     include_bytes!("../../target/wasm/wasm32-unknown-unknown/release/terminal_client.wasm");
 
-/// Wrap raw PTY bytes as a single binary WebSocket frame.
-pub(crate) fn binary_frame(bytes: Vec<u8>) -> Message {
-    Message::Binary(bytes)
-}
-
-/// Strict per-client output budget before backpressure kicks in.
-const MAX_PENDING_BYTES: usize = 1024 * 1024;
+/// Max bytes per WS binary frame.
+pub(crate) const BINARY_FRAME_MAX: usize = 16 * 1024;
 
 /// Control frame telling the client to throw away its parser state.
 const RESET_MESSAGE: &str = r#"{"type":"Reset"}"#;
+/// Control frame ending a replay: output from here on is live.
+const LIVE_MESSAGE: &str = r#"{"type":"Live"}"#;
+/// Control frame saying the shell is gone.
+const EXIT_MESSAGE: &str = r#"{"type":"Exit"}"#;
+
+/// How long to wait for a new client to say how big it is before replaying.
+const FIRST_RESIZE_WAIT: Duration = Duration::from_millis(500);
 
 /// How many catch-up attempts a single client gets before we give up on it.
 ///
@@ -56,126 +61,90 @@ const RESET_MESSAGE: &str = r#"{"type":"Reset"}"#;
 pub(crate) const MAX_CONSECUTIVE_RESYNCS: u32 = 3;
 
 /// The write half of a split WebSocket, i.e. what PTY output is sent on.
-type WsSender = futures_util::stream::SplitSink<axum::extract::ws::WebSocket, Message>;
+type WsSender = SplitSink<WebSocket, Message>;
 
-/// What a client that has consumed up to `sent_upto` still needs before the
-/// stream it is parsing is contiguous again.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Resync {
-    /// Already current; nothing to send.
-    UpToDate,
-    /// Exactly the missing tail. It continues the client's own bytes, so the
-    /// parser resumes mid-sequence exactly where it left off.
-    Tail(Vec<u8>),
-    /// The client's position has aged out of the retained window, so no
-    /// contiguous tail exists. It must drop its parser state and start over
-    /// from the whole retained log (which begins on an ESC boundary).
-    FullReset(Vec<u8>),
+/// Send output as binary frames no larger than [`BINARY_FRAME_MAX`]: history
+/// replays approach 512 KB, past what a WS frame should be.
+async fn send_bytes(ws: &mut WsSender, bytes: &[u8]) -> Result<(), ()> {
+    for chunk in bytes.chunks(BINARY_FRAME_MAX) {
+        ws.send(Message::Binary(chunk.to_vec()))
+            .await
+            .map_err(|_| ())?;
+    }
+    Ok(())
 }
 
-/// Plan the catch-up for a client at `sent_upto` against the retained window
-/// `[start, start + bytes.len())`.
-///
-/// This is the whole backpressure story in one pure function. The old code
-/// dropped the queued frames and then re-sent the *entire* log on top of what
-/// the client had already parsed, which both duplicated bytes and restarted
-/// the parser mid-sequence — the source of the literal escape-sequence text
-/// that ended up painted in the input field. Handing back only the missing
-/// tail makes the stream contiguous and duplicate-free by construction.
-pub(crate) fn resync_plan(start: StreamOffset, bytes: &[u8], sent_upto: StreamOffset) -> Resync {
-    let end = start + bytes.len() as StreamOffset;
-    if sent_upto >= end {
-        return Resync::UpToDate;
-    }
-    if sent_upto < start {
-        return Resync::FullReset(bytes.to_vec());
-    }
-    Resync::Tail(bytes[(sent_upto - start) as usize..].to_vec())
+async fn send_control(ws: &mut WsSender, message: &str) -> Result<(), ()> {
+    ws.send(Message::Text(message.to_string()))
+        .await
+        .map_err(|_| ())
 }
 
-/// Send a client whatever it is missing, and advance `sent_upto` to the end of
-/// the retained window. Returns whether any bytes actually went out (a client
-/// that was already current gets nothing).
+/// Restart a client: `Reset`, the retained log if `with_log`, an image of the
+/// current screen, then `Live`. Returns the offset the client is now at.
 ///
-/// `force_full` skips the "are you current?" test and always restarts the
-/// client; it is the escape hatch for a client that has already spent
-/// `MAX_CONSECUTIVE_RESYNCS` attempts on catch-ups.
+/// The image comes from the mirror parser, so it is exact even though the log
+/// window is a mid-stream cut.
+async fn send_replay(
+    ws: &mut WsSender,
+    session: &Session,
+    with_log: bool,
+) -> Result<StreamOffset, ()> {
+    // Mirror before log: the reader appends to the log first, so the log
+    // always reaches the mirror's offset. No lock is held across an await.
+    let (screen, modes, upto) = {
+        let m = lock(&session.mirror);
+        (
+            m.parser.screen().clone(),
+            m.parser.callbacks().modes,
+            m.upto,
+        )
+    };
+    let mut replay = Vec::new();
+    if with_log {
+        // The reset client is on the normal screen. Point it at whichever
+        // screen the mirror owns *before* the log, or a window that rotated
+        // past the `CSI ? 1049 h` writes a TUI's cells into the normal grid.
+        if let Some(prelude) = alt_align_prelude(false, screen.alternate_screen()) {
+            replay.extend_from_slice(prelude);
+        }
+        replay.extend(lock(&session.history).before(upto));
+    }
+    // The image's baseline is exactly what the client will have parsed.
+    let image = screen_image(&screen, modes, &replay);
+    send_control(ws, RESET_MESSAGE).await?;
+    send_bytes(ws, &replay).await?;
+    send_bytes(ws, &image).await?;
+    send_control(ws, LIVE_MESSAGE).await?;
+    Ok(upto)
+}
+
+/// Send a client whatever it is missing and advance `sent_upto`. Returns
+/// whether anything went out (a client that was already current gets nothing).
 ///
-/// A restart does NOT replay the retained log: that log is a mid-stream
-/// window once the session outgrows it, and a stateful parser cannot rebuild
-/// the true screen from it (the blank-region focus-loss glitch). It replays a
-/// screen image synthesized from the mirror parser instead, which repaints
-/// the exact current screen regardless of where the log window begins.
-///
-/// `ws_sender` is `&mut` and the history/mirror locks are taken only long
-/// enough to clone, so none are held across an await.
+/// `force_full` restarts the client outright; so does a position that has
+/// aged out of the log.
 async fn send_resync(
-    ws_sender: &mut WsSender,
-    history: &std::sync::Arc<std::sync::Mutex<History>>,
-    mirror: &MirrorArc,
+    ws: &mut WsSender,
+    session: &Session,
     sent_upto: &mut StreamOffset,
     force_full: bool,
 ) -> Result<bool, ()> {
-    // A tail only needs the bytes the client is missing; a full restart needs
-    // the whole window. Cloning the window for the common tail case would
-    // copy the log once per resync, which is what made a slow client spin.
-    let (from, bytes) = {
-        let hist = history.lock().expect("history lock poisoned");
-        resync_window(&hist, *sent_upto, force_full)
-    };
-    let start = from;
-    let end = start + bytes.len() as StreamOffset;
-    let plan = resync_plan(start, &bytes, *sent_upto);
-    if matches!(plan, Resync::UpToDate) && !force_full {
-        return Ok(false);
-    }
-    // A tail continues the client's own bytes, so the parser simply resumes
-    // mid-sequence where it stopped. A full restart cannot: the client has
-    // either aged out of the window or never caught up, so it must drop its
-    // parser state first or the log would land on top of its existing screen.
-    let needs_reset = force_full || matches!(plan, Resync::FullReset(_));
-    if needs_reset {
-        ws_sender
-            .send(axum::extract::ws::Message::Text(RESET_MESSAGE.to_string()))
-            .await
-            .map_err(|_| ())?;
-        // Screen image against a blank screen (no retained log ahead of it).
-        // The mirror offset advances with the screen, so continuing from it
-        // (rather than from the log snapshot) keeps the client's stream
-        // contiguous: bytes past it arrive as ordinary live frames.
-        let (image, mirror_upto) = {
-            let m = mirror.lock().expect("mirror lock poisoned");
-            (replay_image(m.parser.screen(), &[]), m.upto)
-        };
-        for frame in binary_chunks(image) {
-            ws_sender.send(frame).await.map_err(|_| ())?;
-        }
-        *sent_upto = mirror_upto;
+    let plan = if force_full {
+        Resync::FullReset
     } else {
-        for frame in binary_chunks(bytes) {
-            ws_sender.send(frame).await.map_err(|_| ())?;
+        lock(&session.history).resync(*sent_upto)
+    };
+    match plan {
+        Resync::UpToDate => return Ok(false),
+        // A tail continues the client's own bytes, so its parser resumes.
+        Resync::Tail(tail) => {
+            send_bytes(ws, &tail).await?;
+            *sent_upto += tail.len() as StreamOffset;
         }
-    }
-    if !needs_reset {
-        *sent_upto = end;
+        Resync::FullReset => *sent_upto = send_replay(ws, session, false).await?,
     }
     Ok(true)
-}
-
-/// The byte window a resync needs: the missing tail normally, the whole
-/// retained log when forcing a restart (its length drives `sent_upto`;
-/// the restart's *screen* comes from the mirror image, not these bytes).
-fn resync_window(
-    hist: &History,
-    sent_upto: StreamOffset,
-    force_full: bool,
-) -> (StreamOffset, Vec<u8>) {
-    if force_full {
-        hist.snapshot()
-    } else {
-        hist.range_from(sent_upto)
-            .unwrap_or_else(|| hist.snapshot())
-    }
 }
 
 /// Counts catch-up attempts for one client so a hopeless one can be cut loose.
@@ -215,42 +184,119 @@ impl ResyncStreak {
     }
 }
 
-/// Bring one client back to a contiguous stream, escalating to a full restart
-/// once it has spent too many attempts on catch-ups.
-async fn resync(
-    ws_sender: &mut WsSender,
-    history: &std::sync::Arc<std::sync::Mutex<History>>,
-    mirror: &MirrorArc,
-    sent_upto: &mut StreamOffset,
-    streak: &mut ResyncStreak,
-) -> Result<(), ()> {
-    let force_full = streak.should_force();
-    let sent = send_resync(ws_sender, history, mirror, sent_upto, force_full).await?;
-    if sent {
-        // A resync that sent nothing (the client was already current) leaves
-        // the streak untouched so it can never escalate a healthy client.
-        streak.attempt();
-    }
-    Ok(())
+/// Forwards one client's share of a session's output.
+struct Forwarder<'a> {
+    ws: &'a mut WsSender,
+    session: &'a Session,
+    sent_upto: StreamOffset,
+    streak: ResyncStreak,
 }
 
-/// Tracks how many bytes a single WebSocket client has queued since its last
-/// drain. Returns `false` when the client has exceeded the budget, at which
-/// point the caller should drop stale frames and flush the latest screen
-/// state (a full history replay) instead of forwarding the overflow.
-#[derive(Default)]
-struct ByteBudget {
-    pending: usize,
-}
-
-impl ByteBudget {
-    fn accept(&mut self, len: usize) -> bool {
-        if self.pending + len > MAX_PENDING_BYTES {
-            self.pending = 0;
-            return false;
+impl Forwarder<'_> {
+    /// Bring the client back to a contiguous stream, escalating to a full
+    /// restart once it has spent too many attempts on catch-ups.
+    async fn resync(&mut self) -> Result<(), ()> {
+        let force = self.streak.should_force();
+        if send_resync(self.ws, self.session, &mut self.sent_upto, force).await? {
+            self.streak.attempt();
         }
-        self.pending += len;
-        true
+        Ok(())
+    }
+
+    async fn frame(&mut self, offset: StreamOffset, bytes: &[u8]) -> Result<(), ()> {
+        // Already covered by a catch-up or the replay.
+        if offset < self.sent_upto {
+            return Ok(());
+        }
+        // A gap, which the client's parser cannot tolerate.
+        if offset != self.sent_upto {
+            return self.resync().await;
+        }
+        self.streak.kept_up();
+        send_bytes(self.ws, bytes).await?;
+        self.sent_upto += bytes.len() as StreamOffset;
+        Ok(())
+    }
+
+    /// Forward until the client goes away or the shell exits.
+    async fn run(
+        mut self,
+        mut pty_rx: broadcast::Receiver<(StreamOffset, std::sync::Arc<Vec<u8>>)>,
+    ) -> Result<(), ()> {
+        use broadcast::error::{RecvError, TryRecvError};
+        let mut exited = self.session.exited.clone();
+        loop {
+            let frame = tokio::select! {
+                biased;
+                frame = pty_rx.recv() => frame,
+                () = async { let _ = exited.wait_for(|e| *e).await; } => break,
+            };
+            match frame {
+                Ok((offset, bytes)) => self.frame(offset, &bytes).await?,
+                // The bounded channel dropped frames; they are in the log.
+                Err(RecvError::Lagged(_)) => self.resync().await?,
+                Err(RecvError::Closed) => break,
+            }
+        }
+        loop {
+            match pty_rx.try_recv() {
+                Ok((offset, bytes)) => self.frame(offset, &bytes).await?,
+                Err(TryRecvError::Lagged(_)) => self.resync().await?,
+                Err(_) => break,
+            }
+        }
+        send_control(self.ws, EXIT_MESSAGE).await?;
+        self.ws.send(Message::Close(None)).await.map_err(|_| ())
+    }
+}
+
+/// Apply one message from the client. Returns whether it was a resize.
+fn client_message(session: &Session, message: Message) -> bool {
+    match message {
+        Message::Text(text) => match serde_json::from_str::<ClientMessage>(&text) {
+            Ok(ClientMessage::Input { data }) => session.send_input(data.into_bytes()),
+            Ok(ClientMessage::Resize {
+                cols,
+                rows,
+                pixel_width,
+                pixel_height,
+            }) => {
+                session.resize(cols, rows, pixel_width, pixel_height);
+                return true;
+            }
+            Err(_) => {}
+        },
+        // Raw PTY input: no JSON framing, bytes go straight to the shell.
+        Message::Binary(bytes) => session.send_input(bytes),
+        _ => {}
+    }
+    false
+}
+
+/// Read and discard until the client closes, so our last frames are not lost
+/// to a connection reset.
+async fn drain(receiver: &mut SplitStream<WebSocket>) {
+    let _ = tokio::time::timeout(Duration::from_secs(1), async {
+        while let Some(Ok(_)) = receiver.next().await {}
+    })
+    .await;
+}
+
+/// Tell a client why it has no shell, in the terminal, the way an exit looks
+/// so that it does not reconnect in a loop.
+async fn refuse(socket: WebSocket, reason: &str) {
+    eprintln!("krust: {reason}");
+    let (mut ws, mut receiver) = socket.split();
+    let text = format!("krust: {reason}\r\n");
+    let sent = async {
+        send_control(&mut ws, RESET_MESSAGE).await?;
+        send_bytes(&mut ws, text.as_bytes()).await?;
+        send_control(&mut ws, LIVE_MESSAGE).await?;
+        send_control(&mut ws, EXIT_MESSAGE).await?;
+        ws.send(Message::Close(None)).await.map_err(|_| ())
+    };
+    if sent.await.is_ok() {
+        drain(&mut receiver).await;
     }
 }
 
@@ -274,17 +320,19 @@ pub(crate) enum ClientMessage {
     },
 }
 
-pub(crate) async fn index() -> ([(header::HeaderName, &'static str); 2], &'static str) {
-    index_response(INDEX_HTML)
-}
-
-fn index_response(body: &'static str) -> ([(header::HeaderName, &'static str); 2], &'static str) {
+pub(crate) async fn index(State(state): State<AppState>) -> impl IntoResponse {
+    let ancestors = HeaderValue::from_str(&state.config.frame_ancestors())
+        .unwrap_or_else(|_| HeaderValue::from_static("frame-ancestors 'self'"));
     (
         [
-            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
-            (header::CACHE_CONTROL, "no-store"),
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/html; charset=utf-8"),
+            ),
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+            (header::CONTENT_SECURITY_POLICY, ancestors),
         ],
-        body,
+        INDEX_HTML,
     )
 }
 
@@ -330,7 +378,7 @@ pub(crate) async fn list_sessions(State(state): State<AppState>, headers: Header
         .iter()
         .filter(|(_, s)| s.is_alive.load(Ordering::SeqCst))
         .map(|(id, s)| {
-            let m = s.mirror.lock().expect("mirror lock poisoned");
+            let m = lock(&s.mirror);
             (m.last_output, id.clone(), m.parser.callbacks().name())
         })
         .collect();
@@ -354,13 +402,17 @@ pub(crate) async fn ws_handler(
     State(state): State<AppState>,
 ) -> impl IntoResponse {
     // Validate WebSocket Origin header to prevent CSWSH.
-    if let Some(origin) = headers.get("origin").and_then(|v| v.to_str().ok()) {
-        if !state.config.is_origin_allowed(origin) {
-            return axum::http::Response::builder()
-                .status(axum::http::StatusCode::FORBIDDEN)
-                .body(axum::body::Body::empty())
-                .unwrap()
-                .into_response();
+    let header = |name| {
+        headers
+            .get(name)
+            .and_then(|v: &HeaderValue| v.to_str().ok())
+    };
+    if let Some(origin) = headers.get(header::ORIGIN) {
+        let allowed = origin
+            .to_str()
+            .is_ok_and(|o| state.config.is_origin_allowed(o, header(header::HOST)));
+        if !allowed {
+            return StatusCode::FORBIDDEN.into_response();
         }
     }
 
@@ -371,6 +423,7 @@ pub(crate) async fn ws_handler(
     let start_dir = query.dir;
 
     ws.on_upgrade(move |socket| handle_socket(socket, state, session_id, start_dir))
+        .into_response()
 }
 
 async fn handle_socket(
@@ -379,226 +432,51 @@ async fn handle_socket(
     session_id: String,
     start_dir: Option<String>,
 ) {
-    let session = get_or_create_session(&state, &session_id, start_dir.as_deref()).await;
-    session
-        .connections
-        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let session = match attach(&state, &session_id, start_dir.as_deref()).await {
+        Ok(session) => session,
+        Err(reason) => return refuse(socket, &reason).await,
+    };
     let (mut ws_sender, mut ws_receiver) = socket.split();
 
-    // 1. Re-sync retained output to the newly connected WebSocket.
-    //
-    // Subscribe *before* snapshotting. Doing it the other way round leaves a
-    // window where the PTY produces output that is neither in the snapshot
-    // nor delivered to this subscriber, which is a permanent hole in the
-    // client's stream. Subscribing first means those frames arrive on the
-    // channel and are handled as ordinary live output.
-    let history = session.history.clone();
-    let mirror = session.mirror.clone();
-    let mut pty_rx = session.tx.subscribe();
+    // 1. Size the terminal for this client, so the replay is laid out right.
+    let deadline = tokio::time::Instant::now() + FIRST_RESIZE_WAIT;
+    loop {
+        match tokio::time::timeout_at(deadline, ws_receiver.next()).await {
+            Ok(Some(Ok(message))) => {
+                if client_message(&session, message) {
+                    break;
+                }
+            }
+            Ok(_) => return,
+            Err(_) => break,
+        }
+    }
 
-    // Mirror first, then the log snapshot. The reader thread appends to the
-    // log *before* advancing the mirror, so `mirror_upto` can never sit past
-    // the snapshot's effect yet: every byte past it is either inside the
-    // snapshot or arrives live on the subscription.
-    let (mirror_screen, mirror_upto) = {
-        let m = mirror.lock().expect("mirror lock poisoned");
-        (m.parser.screen().clone(), m.upto)
-    };
-    let (hist_start, hist_bytes) = {
-        let hist = history.lock().expect("history lock poisoned");
-        hist.snapshot()
-    };
-    // Replay only the log bytes the image does not already account for;
-    // (keep, ..) continues as ordinary live frames, so the client's stream
-    // never duplicates and never gaps.
-    let keep = (mirror_upto.saturating_sub(hist_start) as usize).min(hist_bytes.len());
-    let log = &hist_bytes[..keep];
-    let mut sent_upto = hist_start;
-    // Every attach — new page load or reconnect of a live parser — starts
-    // with a Reset so the server-side replay below is the client's whole
-    // history, never an overlay on old state. The retained log buys
-    // best-effort scrollback; the screen image that follows repaints the
-    // true visible screen from the mirror parser, which is exact even though
-    // the log window is (deliberately) a mid-stream cut.
-    if ws_sender
-        .send(axum::extract::ws::Message::Text(RESET_MESSAGE.to_string()))
-        .await
-        .is_err()
-    {
+    // 2. Replay. Subscribe *before* snapshotting, or output produced in
+    // between would be in neither and the client would silently lose it.
+    let pty_rx = session.tx.subscribe();
+    let Ok(sent_upto) = send_replay(&mut ws_sender, &session, true).await else {
         return;
-    }
-    // The Reset dropped the client's parser, so the replacement always starts
-    // on the normal screen. Point it at whichever screen the mirror currently
-    // owns *before* the retained window is replayed, or a window that rotated
-    // past the `CSI ? 1049 h` that entered it writes the TUI's cells into the
-    // normal grid. The image alone repairs the visible screen; the polluted
-    // normal grid is what surfaced when the TUI later exited.
-    let mut replay: Vec<u8> = Vec::with_capacity(log.len() + 8);
-    if let Some(prelude) = alt_align_prelude(false, mirror_screen.alternate_screen()) {
-        replay.extend_from_slice(prelude);
-    }
-    replay.extend_from_slice(log);
-    for frame in binary_chunks(replay.clone()) {
-        if ws_sender.send(frame).await.is_err() {
-            return;
-        }
-    }
-    // The image's baseline must be exactly what the client has consumed —
-    // the prelude above included — or the diff is taken against a parser that
-    // is on the wrong screen and paints the wrong grid.
-    let image = replay_image(&mirror_screen, &replay);
-    for frame in binary_chunks(image) {
-        if ws_sender.send(frame).await.is_err() {
-            return;
-        }
-    }
-    sent_upto += keep as StreamOffset;
+    };
 
-    // 2. Task: PTY output -> WebSocket
-    let pty_read_task = tokio::spawn(async move {
-        let mut budget = ByteBudget::default();
-        let mut streak = ResyncStreak::default();
-        loop {
-            let (offset, bytes) = match pty_rx.recv().await {
-                Ok(frame) => frame,
-                // The bounded channel dropped frames. The bytes are still in
-                // the log, so hand the client exactly what it missed.
-                Err(broadcast::error::RecvError::Lagged(_)) => {
-                    if resync(
-                        &mut ws_sender,
-                        &history,
-                        &mirror,
-                        &mut sent_upto,
-                        &mut streak,
-                    )
-                    .await
-                    .is_err()
-                    {
-                        break;
-                    }
-                    continue;
-                }
-                Err(broadcast::error::RecvError::Closed) => break,
-            };
-
-            // A frame that starts before `sent_upto` is one a catch-up has
-            // already covered; forwarding it again would duplicate bytes.
-            if offset < sent_upto {
-                continue;
+    // 3. Both directions at once; whichever ends first drops the other.
+    let forwarder = Forwarder {
+        ws: &mut ws_sender,
+        session: &session,
+        sent_upto,
+        streak: ResyncStreak::default(),
+    };
+    let shell_exited = tokio::select! {
+        sent = forwarder.run(pty_rx) => sent.is_ok(),
+        () = async {
+            while let Some(Ok(message)) = ws_receiver.next().await {
+                client_message(&session, message);
             }
-
-            // Anything else means the client's stream is no longer
-            // contiguous, which is the one thing its parser cannot tolerate.
-            if offset != sent_upto {
-                budget.pending = 0;
-                if resync(
-                    &mut ws_sender,
-                    &history,
-                    &mirror,
-                    &mut sent_upto,
-                    &mut streak,
-                )
-                .await
-                .is_err()
-                {
-                    break;
-                }
-                continue;
-            }
-
-            if !budget.accept(bytes.len()) {
-                // Budget exceeded: this client is not draining fast enough
-                // (a throttled or frozen browser tab). Rather than dropping
-                // the frame, catch it up from the log.
-                budget.pending = 0;
-                if resync(
-                    &mut ws_sender,
-                    &history,
-                    &mirror,
-                    &mut sent_upto,
-                    &mut streak,
-                )
-                .await
-                .is_err()
-                {
-                    break;
-                }
-                continue;
-            }
-            streak.kept_up();
-            let len = bytes.len() as StreamOffset;
-            if ws_sender.send(binary_frame(bytes)).await.is_err() {
-                break;
-            }
-            sent_upto += len;
-        }
-    });
-
-    // 3. Task: WebSocket input -> PTY writer & resize handlers
-    let writer = session.writer.clone();
-    let master = session.master.clone();
-    let resize_tx = session.resize_tx.clone();
-
-    let ws_recv_task = tokio::spawn(async move {
-        while let Some(Ok(msg)) = ws_receiver.next().await {
-            if let Message::Text(text) = msg {
-                if let Ok(client_msg) = serde_json::from_str::<ClientMessage>(&text) {
-                    match client_msg {
-                        ClientMessage::Input { data } => {
-                            let writer = writer.clone();
-                            let _ = tokio::task::spawn_blocking(move || {
-                                let _ = pty_write_locked(&writer, data.as_bytes());
-                            })
-                            .await;
-                        }
-                        ClientMessage::Resize {
-                            cols,
-                            rows,
-                            pixel_width,
-                            pixel_height,
-                        } => {
-                            let master = master.clone();
-                            let size = pty_size(cols, rows, pixel_width, pixel_height);
-                            let _ = tokio::task::spawn_blocking(move || {
-                                if let Ok(m) = master.try_lock() {
-                                    let _ = m.resize(size);
-                                }
-                            })
-                            .await;
-                            // Keep the mirror's wrap points aligned with the
-                            // real PTY so the next screen image is laid out
-                            // at the size the client is actually seeing.
-                            let _ = resize_tx.send((cols, rows));
-                        }
-                    }
-                }
-            } else if let Message::Binary(bytes) = msg {
-                // Raw PTY input: no JSON framing, bytes go straight to the shell.
-                let writer = writer.clone();
-                let _ = tokio::task::spawn_blocking(move || {
-                    let _ = pty_write_locked(&writer, &bytes);
-                })
-                .await;
-            }
-        }
-    });
-
-    tokio::select! {
-        _ = pty_read_task => {},
-        _ = ws_recv_task => {},
+        } => false,
+    };
+    if shell_exited {
+        drain(&mut ws_receiver).await;
     }
-
-    // Release this client. The session is kept alive so that a refresh of the
-    // terminal page will re-use the existing session rather than creating a
-    // fresh one. (Closing the PTY master fds would reset the shell, which is
-    // undesired for a persistent terminal session.)
-    //
-    // NOTE: We do NOT remove the session from the map here. The session persists
-    // until the server process restarts, ensuring that a refresh lands on the
-    // same session and the terminal state (scrollback, cursor position, etc.)
-    // is preserved across page reloads.
-    //
-    // If a true session expiry is ever needed, it can be added as a background
-    // TTL task later.
-    let _ = crate::session::drop_connection(&session.connections);
+    // The session stays for the next page load; dropping `session` only
+    // releases this connection.
 }
