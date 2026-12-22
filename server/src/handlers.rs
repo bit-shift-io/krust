@@ -128,10 +128,18 @@ async fn send_replay(
     }
     // The image's baseline is exactly what the client will have parsed.
     let image = screen_image(&screen, modes, &replay);
+    // No client has seen a new session's output, so it is not history: its
+    // startup queries are still waiting for answers, and `Live` goes first.
+    let unseen = with_log && !session.replayed.swap(true, Ordering::SeqCst);
     send_control(ws, RESET_MESSAGE).await?;
+    if unseen {
+        send_control(ws, LIVE_MESSAGE).await?;
+    }
     send_bytes(ws, &replay).await?;
     send_bytes(ws, &image).await?;
-    send_control(ws, LIVE_MESSAGE).await?;
+    if !unseen {
+        send_control(ws, LIVE_MESSAGE).await?;
+    }
     Ok(upto)
 }
 

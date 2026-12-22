@@ -230,7 +230,8 @@ Krust is a Rust terminal emulator with a two-crate workspace:
 - On connect, the server sends `{"type":"Reset"}`, then replays the session's
   scrollback history (up to 512 KB) as a sequence of ≤16 KB binary frames,
   then a **screen image** (see below) that repaints the true visible screen,
-  then `{"type":"Live"}`. The server first waits up to 500 ms for the client's
+  then `{"type":"Live"}` (on a session's first attach `Live` comes straight
+  after `Reset`, so the shell's startup queries are answered). The server first waits up to 500 ms for the client's
   `Resize`, so the replay is laid out at the right size.
 - `{"type":"Exit"}` (text frame) means the shell exited: the server closes the
   socket and drops the session. Spawn failures and a full session table are

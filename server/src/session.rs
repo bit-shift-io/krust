@@ -121,6 +121,8 @@ pub(crate) struct Session {
     /// Becomes true once the shell has exited and its output is published.
     pub(crate) exited: watch::Receiver<bool>,
     pub(crate) connections: AtomicUsize,
+    /// Set by the first client to be sent the output so far.
+    pub(crate) replayed: AtomicBool,
     /// False once the shell has exited or its output can no longer be read.
     pub(crate) is_alive: Arc<AtomicBool>,
 }
@@ -252,6 +254,7 @@ impl Session {
             mirror: mirror.clone(),
             exited: exited.clone(),
             connections: AtomicUsize::new(0),
+            replayed: AtomicBool::new(false),
             is_alive: is_alive.clone(),
         });
 

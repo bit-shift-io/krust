@@ -29,6 +29,8 @@ let scrollbarVisible = false;
 const devicePixelRatio = () => Math.max(1, window.devicePixelRatio || 1);
 
 export function fit() {
+    // A frame collapsed to nothing would otherwise shrink the shell to 2x2.
+    if (!window.innerWidth || !window.innerHeight) return;
     const dpr = devicePixelRatio();
     canvas.width = Math.round(window.innerWidth * dpr);
     canvas.height = Math.round(window.innerHeight * dpr);

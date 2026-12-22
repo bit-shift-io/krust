@@ -736,6 +736,20 @@ test("a new device pixel ratio refits the canvas", async () => {
   }
 });
 
+test("a frame with no size does not shrink the shell", async () => {
+  await open();
+  const resizes = () => page(() => (window as any).__t.sent.filter((m: string) => m.includes('"Resize"')));
+  await sleep(300);
+  const before = await resizes();
+  await page(() => {
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: 0 });
+    dispatchEvent(new Event("resize"));
+  });
+  await sleep(300);
+  const after = await resizes();
+  equal(after.slice(before.length).filter((m: string) => !m.includes(before.at(-1)!)), [], "resizes");
+});
+
 test("the session menu holds its order while open", async () => {
   const other = await open();
   const mine = await open();

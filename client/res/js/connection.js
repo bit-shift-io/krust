@@ -62,6 +62,8 @@ export function send(bytes) {
 
 export function sendResize() {
     if (!ws || ws.readyState !== 1) return;
+    // A collapsed frame has no size worth telling the shell about.
+    if (!window.innerWidth || !window.innerHeight) return;
     const msg = { type: 'Resize', cols: gridCols, rows: gridRows, pixel_width: window.innerWidth, pixel_height: window.innerHeight };
     ws.send(JSON.stringify(msg));
 }
@@ -203,8 +205,9 @@ export function connect() {
     socket.onmessage = (ev) => handleIncoming(ev.data);
     socket.onclose = () => {
         // An exited shell's session is gone; reconnecting would start a
-        // new one behind the user's back.
-        if (exited) return;
+        // new one behind the user's back. Nor may a socket already replaced
+        // start a second one.
+        if (exited || socket !== ws) return;
         const delay = Math.min(1000 * Math.pow(2, reconnectAttempts++), 8000);
         showStatus('reconnecting in ' + delay + 'ms');
         setTimeout(connect, delay);

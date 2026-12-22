@@ -265,6 +265,39 @@ server_test!(every_replay_ends_with_live, {
     assert!(is_text(&frames[0], "Reset"));
 });
 
+// A shell asks the terminal questions as it starts and waits for the answers
+// (fish gives up after ten seconds). The page only answers live output.
+server_test!(a_new_sessions_startup_queries_are_live, {
+    use std::os::unix::fs::PermissionsExt;
+    let shell = scratch("query-shell");
+    std::fs::write(&shell, "#!/bin/sh\nprintf '\\033[c'\nexec sleep 20\n").unwrap();
+    std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let addr = serve(state_with(shell.to_str().unwrap())).await;
+
+    // What arrives before and after `Live` when the size is sent late, so the
+    // shell has asked before the replay is taken.
+    let attach = || {
+        let mut c = connect(addr, "a");
+        std::thread::sleep(Duration::from_millis(300));
+        c.resize(80, 24);
+        let mut live = false;
+        let (mut before, mut after) = (Vec::new(), Vec::new());
+        c.until(|f| {
+            match f {
+                Frame::Binary(b) if live => after.extend_from_slice(b),
+                Frame::Binary(b) => before.extend_from_slice(b),
+                f => live |= is_text(f, "Live"),
+            }
+            live && (contains(&before, b"\x1b[c") || contains(&after, b"\x1b[c"))
+        });
+        (contains(&before, b"\x1b[c"), contains(&after, b"\x1b[c"))
+    };
+
+    assert_eq!(attach(), (false, true), "first attach must answer");
+    assert_eq!(attach(), (true, false), "a reload must not answer again");
+    let _ = std::fs::remove_file(shell);
+});
+
 server_test!(shell_exit_sends_exit_closes_and_drops_the_session, {
     let state = state_with("/bin/sh");
     let addr = serve(state.clone()).await;
