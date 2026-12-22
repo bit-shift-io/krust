@@ -13,30 +13,38 @@ fn main() {
     let client_dir = manifest_dir.join("..").join("client");
 
     let workspace_root = manifest_dir.parent().unwrap();
-    let wasm_out = workspace_root
-        .join("target/wasm/wasm32-unknown-unknown/release/terminal_client.wasm");
+    let wasm_out =
+        workspace_root.join("target/wasm/wasm32-unknown-unknown/release/terminal_client.wasm");
 
-    for entry in walk_rs(&client_dir.join("src")) {
-        println!("cargo:rerun-if-changed={}", entry.display());
-    }
-    for res in ["server.html", "krust_runtime.js"] {
-        println!(
-            "cargo:rerun-if-changed={}",
-            client_dir.join("res").join(res).display()
-        );
+    // Everything that goes into the WASM build. A path that does not exist
+    // would make cargo rerun this script every time.
+    let inputs: Vec<PathBuf> = [
+        client_dir.join("src"),
+        client_dir.join("res"),
+        client_dir.join("Cargo.toml"),
+        workspace_root.join("Cargo.toml"),
+        workspace_root.join("Cargo.lock"),
+        workspace_root.join("vendor"),
+    ]
+    .into_iter()
+    .filter(|p| p.exists())
+    .flat_map(|p| if p.is_dir() { walk_rs(&p) } else { vec![p] })
+    .collect();
+    for input in &inputs {
+        println!("cargo:rerun-if-changed={}", input.display());
     }
     println!("cargo:rerun-if-changed={}", wasm_out.display());
+    println!("cargo:rerun-if-env-changed=KRUST_SKIP_WASM_BUILD");
 
     if env::var("KRUST_SKIP_WASM_BUILD").is_ok() {
         println!("cargo:warning=krust: KRUST_SKIP_WASM_BUILD set, skipping wasm client build");
         return;
     }
 
-    if !wasm_out.exists() || is_stale(&wasm_out, &client_dir) {
+    if !wasm_out.exists() || is_stale(&wasm_out, &inputs) {
         if let Err(e) = build_raw_wasm(&manifest_dir, &client_dir) {
-            eprintln!("cargo:warning=krust: wasm build failed: {}", e);
-            eprintln!("cargo:warning=krust: re-run with KRUST_SKIP_WASM_BUILD=1");
-            return;
+            // Carrying on would embed a missing or out-of-date client.
+            panic!("krust: wasm client build failed: {e} (KRUST_SKIP_WASM_BUILD=1 skips it)");
         }
         // Shrink the wasm binary with wasm-opt if available (20-40% smaller).
         // Silently skipped when wasm-opt is not on PATH.
@@ -86,23 +94,12 @@ fn walk_rs(dir: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// True when any file under `client/src/` or `client/res/` is newer than `pkg_js`.
-fn is_stale(pkg_js: &Path, client_dir: &Path) -> bool {
-    let pkg_time = file_mtime(pkg_js).unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-    let newest_src = newest_mtime(&client_dir.join("src")).unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-    let newest_res = newest_mtime(&client_dir.join("res")).unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-    newest_src > pkg_time || newest_res > pkg_time
-}
-
-/// Get the newest modification time of files in `dir`.
-fn newest_mtime(dir: &Path) -> Option<std::time::SystemTime> {
-    let mut newest = None;
-    for entry in walk_rs(dir) {
-        if let Some(t) = file_mtime(&entry) {
-            newest = Some(newest.map_or(t, |acc: std::time::SystemTime| acc.max(t)));
-        }
-    }
-    newest
+/// True when any input is newer than the built `wasm`.
+fn is_stale(wasm: &Path, inputs: &[PathBuf]) -> bool {
+    let built = file_mtime(wasm).unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+    inputs
+        .iter()
+        .any(|p| file_mtime(p).is_some_and(|t| t > built))
 }
 
 /// Get file modification time.
