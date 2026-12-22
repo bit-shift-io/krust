@@ -174,9 +174,8 @@ fn bytes_result(bytes: Vec<u8>) -> *mut u8 {
 /// Report Rust panics to the browser console instead of losing them.
 ///
 /// A wasm panic reaches JS as a bare `RuntimeError: unreachable` with no
-/// message, and every call site in `server.html` wraps the wasm exports in
-/// `try { ... } catch (_) {}` so the throw is swallowed. A panic inside the
-/// render path is therefore completely invisible: the WebGL framebuffer keeps
+/// message, and the page catches errors around drawing and goes on. A panic
+/// inside the render path is therefore completely invisible: the WebGL framebuffer keeps
 /// presenting the last frame that finished drawing, which reads on screen as
 /// stale text that no longer matches the terminal state. Logging the message
 /// and source location makes that failure mode diagnosable.

@@ -7,7 +7,7 @@
 use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
-        Query, State,
+        Path, Query, State,
     },
     http::header,
     http::HeaderMap,
@@ -32,6 +32,22 @@ use crate::session::{attach, lock, AppState, Session};
 
 const INDEX_HTML: &str = include_str!("../../client/res/server.html");
 const RUNTIME_JS: &str = include_str!("../../client/res/krust_runtime.js");
+/// The page's scripts, served from `/js/`.
+macro_rules! scripts {
+    ($($name:literal),*) => {
+        [$(($name, include_str!(concat!("../../client/res/js/", $name)))),*]
+    };
+}
+const SCRIPTS: [(&str, &str); 8] = scripts![
+    "main.js",
+    "wasm.js",
+    "status.js",
+    "screen.js",
+    "connection.js",
+    "keyboard.js",
+    "pointer.js",
+    "menu.js"
+];
 const TERMINAL_WASM: &[u8] =
     include_bytes!("../../target/wasm/wasm32-unknown-unknown/release/terminal_client.wasm");
 
@@ -348,15 +364,30 @@ pub(crate) async fn pkg_wasm() -> ([(header::HeaderName, &'static str); 2], &'st
     )
 }
 
-/// Serve the `krust` FFI runtime, embedded directly in the binary.
-pub(crate) async fn runtime_js() -> ([(header::HeaderName, &'static str); 2], &'static str) {
+type Script = ([(header::HeaderName, &'static str); 2], &'static str);
+
+fn javascript(source: &'static str) -> Script {
     (
         [
             (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
             (header::CACHE_CONTROL, "no-store"),
         ],
-        RUNTIME_JS,
+        source,
     )
+}
+
+/// Serve the `krust` FFI runtime, embedded directly in the binary.
+pub(crate) async fn runtime_js() -> Script {
+    javascript(RUNTIME_JS)
+}
+
+/// Serve one of the page's scripts.
+pub(crate) async fn script(Path(name): Path<String>) -> Result<Script, StatusCode> {
+    let (_, source) = SCRIPTS
+        .iter()
+        .find(|(n, _)| *n == name)
+        .ok_or(StatusCode::NOT_FOUND)?;
+    Ok(javascript(source))
 }
 
 /// List the running terminals, most recently active first, for the page's

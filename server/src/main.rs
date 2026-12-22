@@ -50,6 +50,7 @@ fn app(state: session::AppState) -> Router {
         .route("/ws", get(handlers::ws_handler))
         .route("/pkg/terminal_client_bg.wasm", get(handlers::pkg_wasm))
         .route("/krust_runtime.js", get(handlers::runtime_js))
+        .route("/js/:name", get(handlers::script))
         .layer(CorsLayer::permissive())
         // Added after the CORS layer, so other websites cannot read it.
         .route("/sessions", get(handlers::list_sessions))
@@ -135,6 +136,65 @@ mod tests {
             "frame-ancestors 'self' http://localhost:3000 http://127.0.0.1:3000 \
              http://localhost:5000"
         );
+    }
+
+    async fn get(path: &str) -> (axum::http::response::Parts, String) {
+        let request = axum::http::Request::builder()
+            .uri(path)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let response = app(test_state("127.0.0.1")).oneshot(request).await.unwrap();
+        let (parts, body) = response.into_parts();
+        let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+        (parts, String::from_utf8(bytes.to_vec()).unwrap_or_default())
+    }
+
+    /// The quoted string following each `marker` in `text`.
+    fn quoted_after<'a>(text: &'a str, marker: &'a str) -> impl Iterator<Item = &'a str> {
+        text.split(marker)
+            .skip(1)
+            .filter_map(|rest| rest.split(['"', '\'']).next())
+    }
+
+    #[tokio::test]
+    async fn every_script_the_page_loads_is_served() {
+        let (_, page) = get("/").await;
+        let mut wanted: Vec<String> = quoted_after(&page, "src=\"").map(str::to_string).collect();
+        assert!(wanted.iter().any(|p| p == "/js/main.js"), "{wanted:?}");
+
+        let mut seen = std::collections::BTreeSet::new();
+        while let Some(path) = wanted.pop() {
+            if !seen.insert(path.clone()) {
+                continue;
+            }
+            let (parts, body) = get(&path).await;
+            assert_eq!(parts.status, axum::http::StatusCode::OK, "{path}");
+            assert!(
+                parts.headers["content-type"]
+                    .to_str()
+                    .unwrap()
+                    .starts_with("text/javascript"),
+                "{path}"
+            );
+            assert_eq!(parts.headers["cache-control"], "no-store", "{path}");
+            // Imports are relative to `/js/`.
+            for marker in ["from './", "import './"] {
+                wanted.extend(quoted_after(&body, marker).map(|name| format!("/js/{name}")));
+            }
+        }
+
+        // A file added to the folder must be routed too.
+        let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/../client/res/js");
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let name = entry.unwrap().file_name().into_string().unwrap();
+            assert!(
+                seen.contains(&format!("/js/{name}")),
+                "{name} is not loaded"
+            );
+        }
+
+        let (parts, _) = get("/js/nope.js").await;
+        assert_eq!(parts.status, axum::http::StatusCode::NOT_FOUND);
     }
 
     #[test]

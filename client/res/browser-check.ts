@@ -6,6 +6,12 @@
 //
 // KRUST_CHECK_PORT (3997), KRUST_CHECK_DEBUG_PORT (9336) and KRUST_CHECK_BIN
 // override the defaults. Only the processes started here are stopped.
+//
+// The preload script and the page functions are untyped browser code.
+// deno-lint-ignore-file no-explicit-any no-window no-window-prefix require-await
+/// <reference lib="deno.ns" />
+/// <reference lib="dom" />
+/// <reference lib="dom.iterable" />
 
 const PORT = Number(Deno.env.get("KRUST_CHECK_PORT") ?? 3997);
 const DEBUG_PORT = Number(Deno.env.get("KRUST_CHECK_DEBUG_PORT") ?? 9336);
@@ -49,15 +55,15 @@ await Deno.writeTextFile(
   JSON.stringify({ port: PORT, allowed_origins: [PARENT] }),
 );
 
-async function portFree(port: number) {
+function portFree(port: number) {
   try {
     Deno.listen({ hostname: "127.0.0.1", port }).close();
   } catch {
     throw new Error(`port ${port} is in use`);
   }
 }
-await portFree(PORT);
-await portFree(DEBUG_PORT);
+portFree(PORT);
+portFree(DEBUG_PORT);
 
 children.push(
   new Deno.Command(BIN, {
@@ -154,7 +160,7 @@ function preload() {
       super(url);
       T.sockets.push(this);
     }
-    send(data: any) {
+    override send(data: any) {
       T.sent.push(typeof data === "string" ? data : new TextDecoder().decode(data));
       super.send(data);
     }
@@ -166,7 +172,7 @@ function preload() {
       readText: () => Promise.resolve("from clipboard"),
     },
   });
-  window.open = (url: any) => (T.opened.push(String(url)), null);
+  (window as any).open = (url: any) => (T.opened.push(String(url)), null);
   const boxed = new Set([
     "init",
     "take_replies",
@@ -224,7 +230,7 @@ async function evaluate<T = any>(expression: string, ctx = context): Promise<T> 
     userActivation: true,
   });
   if (r.type === "exception") throw new Error(r.exceptionDetails.text);
-  return r.result.type === "string" ? JSON.parse(r.result.value) : undefined;
+  return r.result.type === "string" ? JSON.parse(r.result.value) : undefined as T;
 }
 /** Run a function in the page with JSON arguments. */
 const page = <T = any>(f: (...a: any[]) => T, ...args: unknown[]) =>
