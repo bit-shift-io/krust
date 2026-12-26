@@ -136,6 +136,10 @@ impl Client {
         self.send_frame(1, msg.as_bytes());
     }
 
+    pub(crate) fn close_shell(&mut self) {
+        self.send_frame(1, br#"{"type":"Close"}"#);
+    }
+
     /// Frames up to and including the first one `stop` accepts.
     pub(crate) fn until(&mut self, mut stop: impl FnMut(&Frame) -> bool) -> Vec<Frame> {
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -326,6 +330,17 @@ server_test!(shell_exit_sends_exit_closes_and_drops_the_session, {
         "output before Exit is lost"
     );
     assert_eq!(c.next(Duration::from_secs(5)), Some(Frame::Close));
+    assert!(!state.sessions.read().await.contains_key("a"));
+});
+
+// The menu's "Close tab".
+server_test!(a_close_message_ends_the_shell_and_the_session, {
+    let state = state_with("/bin/sh");
+    let addr = serve(state.clone()).await;
+    let mut c = ready(addr, "a");
+    c.input(b"trap '' INT; sleep 20\n");
+    c.close_shell();
+    c.until(|f| is_text(f, "Exit"));
     assert!(!state.sessions.read().await.contains_key("a"));
 });
 

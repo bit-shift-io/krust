@@ -11,8 +11,12 @@ import {
     dropSelection,
 } from './screen.js';
 
+function newId() {
+    return Math.random().toString(36).substring(2, 6);
+}
+
 const params = new URLSearchParams(location.search);
-export const sid = params.get('s') || params.get('session') || (Math.random().toString(36).substring(2, 6));
+export const sid = params.get('s') || params.get('session') || newId();
 const startDir = params.get('dir');
 // OSC 52 lets an application replace the system clipboard. It used to
 // be opt-in (?clipboard=1) because a hostile program could clobber a
@@ -53,6 +57,8 @@ let bytesIn = 0;
 // an embedding page that only shows a "there is new output" mark.
 let lastActivityPing = 0;
 let lastTitle = 'krust | terminal';
+// Set once "Close tab" has asked for the shell to end.
+let closing = false;
 /** Run when a replay resets the terminal, and its mouse modes with it. */
 export const resetHooks = [];
 
@@ -93,7 +99,40 @@ function handleIncoming(data) {
     } else if (type === 'Exit') {
         exited = true;
         showStatus('shell exited - press Enter for a new one', true);
+        if (closing) leave();
+        closing = false;
     }
+}
+
+/** A link to terminal `id`, keeping the clipboard choice. */
+export const terminalUrl = (id) =>
+    '?s=' + encodeURIComponent(id) + (clipboardOptIn ? '' : '&clipboard=0');
+
+export const newTerminalId = newId;
+
+/** End this terminal's shell, then close its tab. */
+export function closeTerminal() {
+    if (exited) {
+        leave();
+    } else if (ws && ws.readyState === 1) {
+        closing = true;
+        ws.send(JSON.stringify({ type: 'Close' }));
+    } else {
+        showStatus("can't reach server");
+    }
+}
+
+// Scripts may only close a tab a script opened. Otherwise move to the most
+// recently used of the other terminals, or stay on the exit message.
+function leave() {
+    window.close();
+    setTimeout(async () => {
+        try {
+            const list = await (await fetch('/sessions', { cache: 'no-store' })).json();
+            const next = list.find((s) => s.id !== sid);
+            if (next) location.replace(terminalUrl(next.id));
+        } catch (_) {}
+    }, 200);
 }
 
 // What parsing produced besides the screen: query replies, a bell, an

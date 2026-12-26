@@ -324,7 +324,13 @@ impl Session {
 
         // Exit: reap the shell, drop the session, then tell the clients.
         thread(move || {
-            while let Ok(None) = lock(&child).try_wait() {
+            loop {
+                // Unlocked while sleeping, or `end` could never get in to
+                // kill the shell.
+                let running = matches!(lock(&child).try_wait(), Ok(None));
+                if !running {
+                    break;
+                }
                 std::thread::sleep(Duration::from_millis(50));
             }
             // Give the reader a moment to publish the last output.
@@ -381,7 +387,7 @@ impl Session {
     }
 
     /// Kill and reap the shell on a thread of its own.
-    fn end(&self) {
+    pub(crate) fn end(&self) {
         let child = self.child.clone();
         let _ = thread(move || kill_and_wait(&child));
     }

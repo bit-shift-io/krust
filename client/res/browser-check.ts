@@ -137,7 +137,7 @@ function send(method: string, params: unknown = {}): Promise<any> {
 }
 
 await send("session.new", { capabilities: {} });
-const context = (await send("browsingContext.create", { type: "tab" })).context;
+let context = (await send("browsingContext.create", { type: "tab" })).context;
 
 // Runs before the page's scripts: records what the page sends and copies, and
 // wraps the wasm exports to count calls and unfreed results.
@@ -846,7 +846,7 @@ test("a frame with no size does not shrink the shell", async () => {
 test("the session menu holds its order while open", async () => {
   const other = await open();
   const mine = await open();
-  const ids = () => page(() => [...document.querySelectorAll("#session-panel a .code")].map((e) => e.textContent));
+  const ids = () => page(() => [...document.querySelectorAll<HTMLAnchorElement>("#session-panel > a")].map((a) => new URL(a.href).searchParams.get("s")));
   const button = await page(() => {
     const r = document.querySelector("#session-menu button")!.getBoundingClientRect();
     return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
@@ -854,7 +854,10 @@ test("the session menu holds its order while open", async () => {
   await click(button);
   await until(async () => (await ids()).includes(mine), "rows");
   const before = await ids();
-  equal(await page(() => document.querySelector("#session-panel a.current .code")!.textContent), mine, "current");
+  const current = () => new URL(document.querySelector<HTMLAnchorElement>("#session-panel a.current")!.href).searchParams.get("s");
+  equal(await page(current), mine, "current");
+  const row = () => [...document.querySelector("#session-panel a.current")!.children].map((e) => e.className);
+  equal(await page(row), ["title", "age"], "a row shows its name and age only");
   const ws = new WebSocket(`ws://127.0.0.1:${PORT}/ws?s=${other}`);
   await new Promise((r) => ws.onopen = r);
   ws.send(JSON.stringify({ type: "Input", data: "say hello\r" }));
@@ -877,12 +880,12 @@ test("the menu switches lan access without losing the terminal", async () => {
       const r = document.querySelector(selector)!.getBoundingClientRect();
       return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
     }, selector);
-  const label = () => page(() => document.querySelector("#session-panel button")?.textContent ?? "");
+  const label = () => page(() => document.querySelector("#session-panel button.lan")?.textContent ?? "");
   const saved = async () => JSON.parse(await Deno.readTextFile(`${tmp}/config/bitshift/krust/config.json`)).host;
   await click(await centre("#session-menu button"));
   for (const [before, after, host] of [["off", "on", "0.0.0.0"], ["on", "off", "127.0.0.1"]]) {
     await until(async () => await label() === `LAN access: ${before}`, before);
-    await click(await centre("#session-panel button"));
+    await click(await centre("#session-panel button.lan"));
     await until(async () => await label() === `LAN access: ${after}`, after);
     equal(await saved(), host, "saved host");
     // The listener was replaced; new connections and the old one both work.
@@ -893,6 +896,69 @@ test("the menu switches lan access without losing the terminal", async () => {
   await press("z");
   equal(await sent(), ["z"], "typing");
   equal(await calls("reset_terminal"), 1, "the terminal did not reconnect");
+});
+
+const menuButton = async (name: string) => {
+  const at = () =>
+    page((name) => {
+      const b = document.querySelector(`#session-panel footer .${name}`);
+      if (!b) return null;
+      const r = b.getBoundingClientRect();
+      return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
+    }, name);
+  if (!await at()) {
+    await click(await page(() => {
+      const r = document.querySelector("#session-menu button")!.getBoundingClientRect();
+      return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
+    }));
+    await until(async () => !!await at(), name);
+  }
+  return await at() as { x: number; y: number };
+};
+const tabs = async () => (await send("browsingContext.getTree", {})).contexts as { context: string; url: string }[];
+const terminals = async () => (await fetch(`${BASE}/sessions`).then((r) => r.json())).map((s: any) => s.id) as string[];
+
+test("new tab opens another terminal, and close tab ends it", async () => {
+  const mine = await open();
+  const before = (await tabs()).map((t) => t.context);
+  await click(await menuButton("new"));
+  let opened: { context: string; url: string } | undefined;
+  await until(async () => {
+    opened = (await tabs()).find((t) => !before.includes(t.context) && t.url.includes("?s="));
+    return !!opened;
+  }, "new tab");
+  const other = new URL(opened!.url).searchParams.get("s")!;
+  assert(other !== mine, "same terminal");
+  await until(async () => (await terminals()).includes(other), "shell");
+
+  // Close it from its own menu.
+  const main = context;
+  context = opened!.context;
+  try {
+    await send("browsingContext.activate", { context });
+    await until(() => evaluate("!!window.__t && window.__t.sent.length > 0", context), "page");
+    await click(await menuButton("close"));
+    await sleep(300);
+    assert((await terminals()).includes(other), "one click closed it");
+    await click(await menuButton("close"));
+    await until(async () => !(await tabs()).some((t) => t.context === opened!.context), "tab closed");
+  } finally {
+    context = main;
+    await send("browsingContext.activate", { context });
+  }
+  const left = await terminals();
+  assert(!left.includes(other) && left.includes(mine), "wrong shell ended");
+});
+
+test("close tab moves to another terminal when the browser keeps the tab", async () => {
+  await open();
+  const mine = await open();
+  // As for a tab the user opened: scripts may not close it.
+  await page(() => window.close = () => {});
+  await click(await menuButton("close"));
+  await click(await menuButton("close"));
+  await until(async () => !(await page(() => location.href)).includes(mine), "moved");
+  assert(!(await terminals()).includes(mine), "shell still running");
 });
 
 test("no session menu when embedded", async () => {

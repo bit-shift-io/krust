@@ -239,6 +239,7 @@ Krust is a Rust terminal emulator with a two-crate workspace:
 |---|---|---|
 | `Input` | JSON `{"type":"Input","data":"..."}` | Keyboard input (UTF-8 string) |
 | `Resize` | JSON `{"type":"Resize","cols":N,"rows":M,"pixel_width":W,"pixel_height":H}` | Terminal resize |
+| `Close` | JSON `{"type":"Close"}` | End the shell (the menu's "Close tab"); `Exit` follows |
 | Binary | Raw bytes | Alternative raw input path |
 
 ### Server → Client

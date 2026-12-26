@@ -290,6 +290,7 @@ fn client_message(session: &Session, message: Message) -> bool {
                 session.resize(cols, rows, pixel_width, pixel_height);
                 return true;
             }
+            Ok(ClientMessage::Close) => session.end(),
             Err(_) => {}
         },
         // Raw PTY input: no JSON framing, bytes go straight to the shell.
@@ -344,6 +345,8 @@ pub(crate) enum ClientMessage {
         pixel_width: u16,
         pixel_height: u16,
     },
+    /// End the shell, and with it the session.
+    Close,
 }
 
 pub(crate) async fn index(State(state): State<AppState>) -> impl IntoResponse {

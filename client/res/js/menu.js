@@ -1,9 +1,10 @@
 // --- Session menu ------------------------------------------------------
-// Lists the server's running terminals, with the LAN access switch below them
-// (only the server's own machine is offered it). It only polls while open, and
-// keeps its own events away from the terminal's window listeners.
+// Lists the server's running terminals, with "New tab", "Close tab" and the
+// LAN access switch below them (only the server's own machine is offered the
+// switch). It only polls while open, and keeps its own events away from the
+// terminal's window listeners.
 
-import { sid, clipboardOptIn } from './connection.js';
+import { sid, terminalUrl, newTerminalId, closeTerminal } from './connection.js';
 import { showStatus } from './status.js';
 
 export const sessionMenu = document.getElementById('session-menu');
@@ -30,25 +31,62 @@ function sessionRow(session) {
     let row = sessionRows.get(session.id);
     if (!row) {
         row = document.createElement('a');
-        row.href = '?s=' + encodeURIComponent(session.id) + (clipboardOptIn ? '' : '&clipboard=0');
+        row.href = terminalUrl(session.id);
         if (session.id === sid) row.className = 'current';
-        for (const name of ['title', 'code', 'age']) {
+        for (const name of ['title', 'age']) {
             const span = document.createElement('span');
             span.className = name;
             row.append(span);
         }
         sessionRows.set(session.id, row);
     }
-    [session.title, session.id, formatAge(session.idle_secs)].forEach((text, i) => {
+    [session.title, formatAge(session.idle_secs)].forEach((text, i) => {
         // Titles come from whatever runs in the PTY: text, never HTML.
         if (row.children[i].textContent !== text) row.children[i].textContent = text;
     });
     return row;
 }
 
-// The switch stays one element so a poll cannot swallow a click on it.
-const lanButton = document.createElement('button');
-lanButton.className = 'lan';
+// Below the list. Its buttons are each one element for as long as the menu
+// lives, so a poll cannot swallow a click on them.
+const footer = document.createElement('footer');
+
+function footerButton(name, onClick) {
+    const button = document.createElement('button');
+    button.className = name;
+    button.addEventListener('mousedown', (e) => e.preventDefault());
+    button.addEventListener('click', onClick);
+    footer.append(button);
+    return button;
+}
+
+// A link, which no popup blocker stops and which takes a middle click.
+const newLink = document.createElement('a');
+newLink.className = 'new';
+newLink.target = '_blank';
+newLink.rel = 'noopener';
+newLink.textContent = 'New tab';
+newLink.addEventListener('mousedown', (e) => e.preventDefault());
+// Closed once the browser has followed the link, which needs it in the page.
+newLink.addEventListener('click', () => setTimeout(() => setSessionMenu(false)));
+footer.append(newLink);
+
+// Closing kills whatever is running, so it takes a second click.
+let closeArmed = false;
+const closeButton = footerButton('close', () => {
+    if (!closeArmed) return armClose(true);
+    setSessionMenu(false);
+    closeTerminal();
+});
+
+function armClose(armed) {
+    closeArmed = armed;
+    closeButton.textContent = armed ? 'Click again to close' : 'Close tab';
+}
+
+const lanButton = footerButton('lan', switchLan);
+// Added once the server says this machine may use it.
+lanButton.remove();
 let lan = null;
 
 function showLan(state) {
@@ -65,8 +103,7 @@ async function fetchLan(options) {
     return (await response.json()).lan;
 }
 
-lanButton.addEventListener('mousedown', (e) => e.preventDefault());
-lanButton.addEventListener('click', async () => {
+async function switchLan() {
     lanButton.disabled = true;
     try {
         showLan(await fetchLan({ method: 'POST', body: String(!lan) }));
@@ -74,16 +111,16 @@ lanButton.addEventListener('click', async () => {
         showStatus("couldn't change LAN access");
     }
     lanButton.disabled = false;
-});
+}
 
 // Add and remove rows without moving the ones already shown, which
 // would blur them.
 function showRows(rows) {
     for (const child of [...sessionPanel.children]) {
-        if (child !== lanButton && !rows.includes(child)) child.remove();
+        if (child !== footer && !rows.includes(child)) child.remove();
     }
     for (const row of rows) {
-        if (!row.isConnected) sessionPanel.insertBefore(row, lanButton.isConnected ? lanButton : null);
+        if (!row.isConnected) sessionPanel.insertBefore(row, footer);
     }
 }
 
@@ -101,7 +138,7 @@ async function refreshSessions() {
     if (poll !== sessionPoll) return;
     if (state !== null && !lanButton.disabled) {
         showLan(state);
-        if (!lanButton.isConnected) sessionPanel.append(lanButton);
+        if (!lanButton.isConnected) footer.append(lanButton);
     }
     if (list) {
         // `sessionRows` keeps the order from when the menu opened, so
@@ -123,7 +160,12 @@ function setSessionMenu(open) {
     sessionButton.setAttribute('aria-expanded', String(open));
     sessionPanel.replaceChildren();
     sessionRows.clear();
-    if (open) refreshSessions();
+    armClose(false);
+    if (open) {
+        newLink.href = terminalUrl(newTerminalId());
+        sessionPanel.append(footer);
+        refreshSessions();
+    }
 }
 
 if (window.parent !== window) {

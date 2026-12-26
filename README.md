@@ -55,7 +55,7 @@ the only source of `host` and `port`**: the `HOST` and `PORT` environment
 variables are not consulted, because `HOST` is set by default in some shells.
 Grit's settings page maintains `host` for you, and the "LAN access" switch at the
 bottom of the session menu (shown only on this machine) changes it while krust
-runs.
+runs. Above it, "New tab" opens another terminal and "Close tab" ends this one.
 
 `host` is the security boundary: `127.0.0.1` restricts krust to this machine,
 while `0.0.0.0` makes the terminal, a shell, reachable by anything on the
