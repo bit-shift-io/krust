@@ -725,6 +725,67 @@ test("a swipe scrolls and does not select", async () => {
   equal(await clipboard(), [], "clipboard");
 });
 
+test("a fast swipe keeps scrolling after the finger lifts, then stops", async () => {
+  await open();
+  await inject(lines(300));
+  await forget();
+  const a = await at(15, 5);
+  // The whole swipe in one call, so WebDriver latency cannot slow it.
+  const lifted = await page(async (y0: number, x: number) => {
+    const target = document.querySelector("canvas")!;
+    const fire = (type: string, y: number) => {
+      const t = new Touch({ identifier: 1, target, clientX: x, clientY: y });
+      const none = type === "touchend";
+      target.dispatchEvent(new TouchEvent(type, {
+        bubbles: true, cancelable: true, touches: none ? [] : [t], changedTouches: [t],
+      }));
+    };
+    fire("touchstart", y0);
+    for (let i = 1; i <= 6; i++) {
+      await new Promise((r) => setTimeout(r, 12));
+      fire("touchmove", y0 + i * 30);
+    }
+    fire("touchend", y0 + 180);
+    return (window as any).__t.exports.scroll_offset();
+  }, a.y, a.x);
+  await sleep(300);
+  const during = await exported("scroll_offset");
+  if (!(during > lifted)) throw new Error(`no fling: ${lifted} -> ${during}`);
+  await sleep(6000);
+  const settled = await exported("scroll_offset");
+  await sleep(300);
+  equal(await exported("scroll_offset"), settled, "stopped");
+});
+
+test("a touch stops a fling at once", async () => {
+  await open();
+  await inject(lines(300));
+  await forget();
+  const a = await at(15, 5);
+  await page(async (y0: number, x: number) => {
+    const target = document.querySelector("canvas")!;
+    const fire = (type: string, y: number) => {
+      const t = new Touch({ identifier: 1, target, clientX: x, clientY: y });
+      const none = type === "touchend";
+      target.dispatchEvent(new TouchEvent(type, {
+        bubbles: true, cancelable: true, touches: none ? [] : [t], changedTouches: [t],
+      }));
+    };
+    fire("touchstart", y0);
+    for (let i = 1; i <= 6; i++) {
+      await new Promise((r) => setTimeout(r, 12));
+      fire("touchmove", y0 + i * 30);
+    }
+    fire("touchend", y0 + 180);
+  }, a.y, a.x);
+  await sleep(150);
+  await touch("touchstart", a);
+  const stopped = await exported("scroll_offset");
+  await sleep(500);
+  equal(await exported("scroll_offset"), stopped, "kept scrolling after the touch");
+  await touch("touchend", a);
+});
+
 test("a swipe in a mouse app reports the wheel", async () => {
   await open();
   await inject("\x1b[?1000h\x1b[?1006h");

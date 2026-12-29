@@ -260,11 +260,56 @@ function liftFinger() {
     finger = null;
 }
 
+// Fling: a swipe let go while still moving keeps scrolling and slows down.
+const FLING_WINDOW_MS = 100;    // only the end of the swipe sets the speed
+const FLING_MIN_SPEED = 0.3;    // px/ms below which the swipe just stops
+const FLING_MAX_SPEED = 12;     // px/ms
+const FLING_GAIN = 1.5;         // a flick goes further than the finger did
+const FLING_FRICTION = 0.0015;  // per ms: speed falls to 1/e in ~670 ms
+const FLING_STOP_SPEED = 0.02;  // px/ms
+let fling = null;               // { id, speed, rem, cell, e }
+
+function stopFling() {
+    if (fling) cancelAnimationFrame(fling.id);
+    fling = null;
+}
+
+// Scroll by whole rows; a negative count goes forward, as when swiping up.
+function scrollRows(rows, cell, e) {
+    if (mouse_tracking() !== 1 && scrollback_len() > 0) doScroll(rows);
+    else turnWheel(-rows / (mouse_tracking() === 1 ? WHEEL_LINES_PER_REPORT : 1), cell, e);
+}
+
+function startFling(speed, cell, e) {
+    stopFling();
+    const state = { id: 0, speed, rem: 0, cell, e };
+    let last = performance.now();
+    const step = (now) => {
+        const dt = Math.min(now - last, 50);
+        last = now;
+        state.rem += state.speed * dt;
+        state.speed *= Math.exp(-FLING_FRICTION * dt);
+        const rows = Math.trunc(state.rem / cellH);
+        if (rows !== 0) {
+            state.rem -= rows * cellH;
+            scrollRows(rows, state.cell, state.e);
+        }
+        if (Math.abs(state.speed) < FLING_STOP_SPEED || document.hidden) {
+            fling = null;
+            return;
+        }
+        state.id = requestAnimationFrame(step);
+    };
+    state.id = requestAnimationFrame(step);
+    fling = state;
+}
+
 window.addEventListener('touchstart', (e) => {
+    stopFling();
     liftFinger();
     if (e.touches.length !== 1 || scrollbarEl.contains(e.target)) return;
     const { clientX: x, clientY: y } = e.touches[0];
-    const pressed = { x, y, lastY: y, mode: 'press' };
+    const pressed = { x, y, lastY: y, mode: 'press', samples: [] };
     pressed.timer = setTimeout(() => {
         pressed.mode = 'select';
         pressed.anchor = cellFromPoint(x, y);
@@ -288,12 +333,14 @@ window.addEventListener('touchmove', (e) => {
         select(finger.anchor, cell);
         return;
     }
+    const now = performance.now();
+    finger.samples.push({ t: now, y });
+    while (finger.samples.length > 1 && now - finger.samples[0].t > FLING_WINDOW_MS) finger.samples.shift();
     // The text follows the finger: down goes back in history.
     const rows = Math.trunc((y - finger.lastY) / cellH);
     if (rows === 0) return;
     finger.lastY += rows * cellH;
-    if (mouse_tracking() !== 1 && scrollback_len() > 0) doScroll(rows);
-    else turnWheel(-rows / (mouse_tracking() === 1 ? WHEEL_LINES_PER_REPORT : 1), cell, e);
+    scrollRows(rows, cell, e);
 }, { passive: false });
 
 window.addEventListener('touchend', (e) => {
@@ -301,10 +348,25 @@ window.addEventListener('touchend', (e) => {
         // No emulated click, which would clear what was just selected.
         e.preventDefault();
         copyToClipboard(callStringExport(selected_text));
+    } else if (finger?.mode === 'swipe') {
+        const now = performance.now();
+        const s = finger.samples;
+        const first = s[0], end = s[s.length - 1];
+        // A finger that paused before lifting leaves nothing to carry on.
+        if (end && first !== end && now - end.t < FLING_WINDOW_MS) {
+            const speed = FLING_GAIN * (end.y - first.y) / (end.t - first.t);
+            if (Math.abs(speed) >= FLING_MIN_SPEED) {
+                const clamped = Math.sign(speed) * Math.min(Math.abs(speed), FLING_MAX_SPEED);
+                startFling(clamped, cellFromPoint(finger.x, end.y), e);
+            }
+        }
     }
     liftFinger();
 }, { passive: false });
-window.addEventListener('touchcancel', liftFinger);
+window.addEventListener('touchcancel', () => {
+    stopFling();
+    liftFinger();
+});
 
 // Wheel deltas are not one-event-per-notch everywhere: clicky mice send a
 // single event per detent, but high-resolution wheels and trackpads send a
