@@ -46,6 +46,8 @@ const COLS: u32 = 64;
 const NARROW_ROWS: u32 = 16;
 /// Atlas rows of on-demand wide glyphs, each holding `COLS / 2`.
 const WIDE_ROWS: u32 = 32;
+/// Times a blank static bake is repeated before the atlas is used anyway.
+const BAKE_TRIES: u32 = 3;
 
 /// Codepoints baked into the atlas up front, in regular style.
 const STATIC_RANGES: &[(u32, u32)] = &[
@@ -207,8 +209,20 @@ impl GlyphAtlas {
     fn new(gl: JsHandle, glyph_w: u32, glyph_h: u32, dpr: f64) -> Result<Self, String> {
         let mut atlas = Self::blank(glyph_w, glyph_h);
         atlas.dpr = dpr;
-        let mut data = vec![0u8; (atlas.width * atlas.height * 4) as usize];
-        atlas.bake_static(&mut data, dpr);
+        let mut data = Vec::new();
+        // The browser's text engine has come back blank right after a tab or
+        // frame was shown again, and the atlas is kept until the cell size
+        // changes, so a bad bake would stay on screen: check it and go again.
+        for attempt in 1..=BAKE_TRIES {
+            data = vec![0u8; (atlas.width * atlas.height * 4) as usize];
+            atlas.bake_static(&mut data, dpr);
+            if atlas.probes_are_lit(&data) {
+                break;
+            }
+            ffi::console_log(&format!(
+                "KRUST: atlas bake blank (attempt {attempt} of {BAKE_TRIES})"
+            ));
+        }
         // The last padding texel is an opaque sample for flat fills.
         let len = data.len();
         data[len - 4..].fill(255);
@@ -236,6 +250,28 @@ impl GlyphAtlas {
         );
         atlas.texture = texture;
         Ok(atlas)
+    }
+
+    /// Whether some ink landed in the slots of a few plain glyphs. Host builds
+    /// have no text engine to blame, so they always pass.
+    fn probes_are_lit(&self, data: &[u8]) -> bool {
+        if cfg!(not(target_arch = "wasm32")) {
+            return true;
+        }
+        "Me0#".chars().all(|c| {
+            let Some(slot) = static_slot(&c.to_string(), 0, false) else {
+                return true;
+            };
+            let (x, y) = self.static_origin(slot);
+            (0..self.glyph_h).any(|row| {
+                let from = (((y + row) * self.width + x) * 4) as usize;
+                data[from..from + (self.glyph_w * 4) as usize]
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .any(|p| p[3] != 0)
+            })
+        })
     }
 
     /// Pixel origin of a slot.
@@ -357,6 +393,18 @@ impl GlyphAtlas {
                     complete = false;
                     continue;
                 };
+                // A letter or digit with no ink is the text engine failing,
+                // not a glyph: leave the slots unbaked and try again.
+                let blank = chunk.iter().zip(&bitmaps).any(|(p, bitmap)| {
+                    p.text.chars().next().is_some_and(char::is_alphanumeric)
+                        && bitmap.as_chunks::<4>().0.iter().all(|px| px[3] == 0)
+                });
+                if blank {
+                    ffi::console_log("KRUST: glyph bake blank, trying again");
+                    self.release(chunk);
+                    complete = false;
+                    continue;
+                }
                 for (p, bitmap) in chunk.iter().zip(bitmaps) {
                     let (x, y) = self.dynamic_origin(wide, p.slot);
                     let pool = if wide {
